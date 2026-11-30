@@ -862,10 +862,10 @@ The End"></textarea>
     </div>
   </div>
 
-  <!-- "Delete this entry?" confirmation for the trash button on entry
-       cards (not Quick Notes). Same look as the Log out popup above.
-       The message (with the entry's title) is filled in by
-       openDeleteEntryConfirm() in script.js. -->
+  <!-- Shared "Delete this entry?" / "Delete this note?" confirmation
+       (entry trash buttons and the Quick Note popup's Delete Note).
+       Same look as the Log out popup above. Heading and message are
+       filled in by openDeleteConfirm() in script.js. -->
   <div id="deleteEntryConfirmOverlay" class="modal-overlay" style="display: none;">
     <div class="modal-box logout-confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="deleteEntryConfirmHeading" aria-describedby="deleteEntryConfirmMessage">
       <h3 id="deleteEntryConfirmHeading" class="logout-confirm-title">Delete this entry?</h3>

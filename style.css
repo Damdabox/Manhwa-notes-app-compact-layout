@@ -4012,6 +4012,12 @@ body.private-mode #manhwaList {
 /* "Delete this entry?" popup: same box as Log out, plus the entry's
    title (long words wrap instead of widening the box) and a red
    Delete button. Cancel stays the blue, primary one. */
+/* Above the Quick Note popup (same z-index, later in the page), since
+   "Delete Note" opens this on top of it. */
+#deleteEntryConfirmOverlay {
+  z-index: 1001;
+}
+
 .delete-entry-confirm-message {
   margin: 0;
   color: #ccc;

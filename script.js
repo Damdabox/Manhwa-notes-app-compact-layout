@@ -5547,12 +5547,13 @@ function buildEntryActions(entry, onEditClick) {
   deleteButton.title = 'Delete';
   deleteButton.setAttribute('aria-label', 'Delete');
   deleteButton.addEventListener('click', function () {
-    // Quick Notes keep their old one-tap delete (no popup); every
-    // other entry asks "Delete this entry?" first - see
-    // openDeleteEntryConfirm() in the "Delete entry confirmation"
+    // Every entry asks first ("Delete this entry?", or "Delete this
+    // note?" for Quick Notes) - see the "Delete entry confirmation"
     // section below. Only its Delete button calls deleteEntryNow().
     if (entry.type === 'Note') {
-      deleteEntryNow(entry);
+      openDeleteNoteConfirm(entry, deleteButton, function (live) {
+        deleteEntryNow(live);
+      });
       return;
     }
     openDeleteEntryConfirm(entry, deleteButton);
@@ -5621,10 +5622,11 @@ function deleteEntryNow(entry) {
 }
 
 // --- Delete entry confirmation ---
-// "Delete this entry?" popup in front of the trash button (comics and
-// Videos; Quick Notes skip it). Same look as the "Log out?" popup.
-// Cancel, the backdrop and Escape all close it without deleting.
+// One shared "Delete ...?" popup (comics, Videos and Quick Notes).
+// Same look as the "Log out?" popup. Cancel, the backdrop and Escape
+// all close it without deleting; only Delete runs the pending action.
 const deleteEntryConfirmOverlay = document.getElementById('deleteEntryConfirmOverlay');
+const deleteEntryConfirmHeading = document.getElementById('deleteEntryConfirmHeading');
 const deleteEntryConfirmMessage = document.getElementById('deleteEntryConfirmMessage');
 const deleteEntryCancelButton = document.getElementById('deleteEntryCancelButton');
 const deleteEntryConfirmButton = document.getElementById('deleteEntryConfirmButton');
@@ -5632,35 +5634,67 @@ const DELETE_ENTRY_TITLE_MAX = 60;
 // Ignore Delete for a moment after the popup opens, so a double tap
 // on the trash button can't land on Delete by accident.
 const DELETE_ENTRY_ARM_DELAY_MS = 500;
-let deleteEntryPending = null;
+let deleteEntryPendingAction = null;
 let deleteEntryReturnFocus = null;
 let deleteEntryOpenedAt = 0;
 
-function openDeleteEntryConfirm(entry, returnFocusTo) {
-  const rawTitle = (entry.title || '').trim();
-  let message;
-  if (rawTitle) {
-    const shown = rawTitle.length > DELETE_ENTRY_TITLE_MAX
-      ? rawTitle.slice(0, DELETE_ENTRY_TITLE_MAX - 1).trimEnd() + '\u2026'
-      : rawTitle;
-    message = 'Delete \u201c' + shown + '\u201d?';
-  } else {
-    message = 'Delete this entry?';
-  }
-  // textContent, never innerHTML: the title is user-typed.
-  deleteEntryConfirmMessage.textContent = message;
-  deleteEntryConfirmMessage.title = rawTitle;
+// Shortens text to DELETE_ENTRY_TITLE_MAX characters with an ellipsis.
+function truncateForDeleteConfirm(text) {
+  return text.length > DELETE_ENTRY_TITLE_MAX
+    ? text.slice(0, DELETE_ENTRY_TITLE_MAX - 1).trimEnd() + '\u2026'
+    : text;
+}
 
-  deleteEntryPending = entry;
+// heading/message/fullText are plain text (set with textContent, never
+// innerHTML, since they can hold user-typed titles and note text).
+// onConfirm runs only when Delete is pressed.
+function openDeleteConfirm(heading, message, fullText, returnFocusTo, onConfirm) {
+  deleteEntryConfirmHeading.textContent = heading;
+  deleteEntryConfirmMessage.textContent = message;
+  deleteEntryConfirmMessage.title = fullText;
+
+  deleteEntryPendingAction = onConfirm;
   deleteEntryReturnFocus = returnFocusTo || null;
   deleteEntryOpenedAt = Date.now();
   deleteEntryConfirmOverlay.style.display = 'flex';
   deleteEntryCancelButton.focus();
 }
 
+function openDeleteEntryConfirm(entry, returnFocusTo) {
+  const rawTitle = (entry.title || '').trim();
+  const message = rawTitle
+    ? 'Delete \u201c' + truncateForDeleteConfirm(rawTitle) + '\u201d?'
+    : 'Delete this entry?';
+  openDeleteConfirm('Delete this entry?', message, rawTitle, returnFocusTo, function () {
+    // A sync while the popup was open may have swapped in a fresh copy
+    // of this entry, or removed it. Delete the live one, or nothing.
+    const live = manhwaEntries.indexOf(entry) !== -1 ? entry : findEntryById(entry.id);
+    if (live) {
+      deleteEntryNow(live);
+    }
+  });
+}
+
+// Quick Notes: previews the note's text (links are plain URLs inside
+// it, so a link note shows its URL), falling back to its title, then
+// to "this note". onDelete(liveNote) is the caller's existing delete.
+function openDeleteNoteConfirm(note, returnFocusTo, onDelete) {
+  const rawText = (note.noteText || '').replace(/\s+/g, ' ').trim() ||
+    (note.title || '').replace(/\s+/g, ' ').trim();
+  const message = rawText
+    ? 'Delete \u201c' + truncateForDeleteConfirm(rawText) + '\u201d?'
+    : 'Delete this note?';
+  openDeleteConfirm('Delete this note?', message, rawText, returnFocusTo, function () {
+    const live = manhwaEntries.indexOf(note) !== -1 ? note : findEntryById(note.id);
+    if (live) {
+      onDelete(live);
+    }
+  });
+}
+
 function closeDeleteEntryConfirm() {
   deleteEntryConfirmOverlay.style.display = 'none';
-  deleteEntryPending = null;
+  deleteEntryPendingAction = null;
   const target = deleteEntryReturnFocus;
   deleteEntryReturnFocus = null;
   if (target && target.isConnected) {
@@ -5673,17 +5707,11 @@ deleteEntryConfirmButton.addEventListener('click', function () {
   if (Date.now() - deleteEntryOpenedAt < DELETE_ENTRY_ARM_DELAY_MS) {
     return;
   }
-  const entry = deleteEntryPending;
+  const action = deleteEntryPendingAction;
   deleteEntryReturnFocus = null;
   closeDeleteEntryConfirm();
-  if (!entry) {
-    return;
-  }
-  // A sync while the popup was open may have swapped in a fresh copy
-  // of this entry, or removed it. Delete the live one, or nothing.
-  const live = manhwaEntries.indexOf(entry) !== -1 ? entry : findEntryById(entry.id);
-  if (live) {
-    deleteEntryNow(live);
+  if (action) {
+    action();
   }
 });
 deleteEntryConfirmOverlay.addEventListener('click', function (event) {
@@ -5694,6 +5722,9 @@ deleteEntryConfirmOverlay.addEventListener('click', function (event) {
 document.addEventListener('keydown', function (event) {
   if (event.key === 'Escape' && deleteEntryConfirmOverlay.style.display !== 'none') {
     closeDeleteEntryConfirm();
+    // Only close this popup, not the Quick Note popup underneath it
+    // (its Escape listener is registered later on document).
+    event.stopImmediatePropagation();
   }
 });
 
@@ -9526,24 +9557,28 @@ quickNoteModalSaveButton.addEventListener('click', function () {
 // note (see openQuickNoteModal() above), so editingQuickNoteEntry is
 // guaranteed to be a real entry here, never null. Removes it from
 // manhwaEntries entirely (same .indexOf() + .splice() pattern
-// buildEntryActions() uses to delete a whole comic). A confirm() prompt
-// guards this since - unlike deleting a comic from the shelf, which is
+// buildEntryActions() uses to delete a whole comic). The shared
+// "Delete this note?" popup guards this since - unlike deleting a comic from the shelf, which is
 // one click away either way - there's no separate "Edit" step here that
 // could have warned you first; Delete is the very first button in this
 // popup that changes anything.
 quickNoteModalDeleteButton.addEventListener('click', function () {
-  const confirmed = confirm('Delete this note? This cannot be undone.');
-  if (!confirmed) {
-    return;
-  }
-
-  const indexToRemove = manhwaEntries.indexOf(editingQuickNoteEntry);
-  manhwaEntries.splice(indexToRemove, 1);
-  saveToStorage();
-  deleteEntryFromSupabase(editingQuickNoteEntry.id);
-  removeEntryFromAllLists(editingQuickNoteEntry.id);
-  renderList();
-  closeQuickNoteModal();
+  // Shared "Delete this note?" popup (see openDeleteNoteConfirm()); it
+  // sits above this one. The delete below runs only on its Delete.
+  openDeleteNoteConfirm(editingQuickNoteEntry, quickNoteModalDeleteButton, function () {
+    // The note popup may have been closed, or the note swapped/removed
+    // by a sync, while the confirmation was up.
+    if (!editingQuickNoteEntry || manhwaEntries.indexOf(editingQuickNoteEntry) === -1) {
+      return;
+    }
+    const indexToRemove = manhwaEntries.indexOf(editingQuickNoteEntry);
+    manhwaEntries.splice(indexToRemove, 1);
+    saveToStorage();
+    deleteEntryFromSupabase(editingQuickNoteEntry.id);
+    removeEntryFromAllLists(editingQuickNoteEntry.id);
+    renderList();
+    closeQuickNoteModal();
+  });
 });
 
 // Switches the active Type tab to filterValue (e.g. "Videos" or
