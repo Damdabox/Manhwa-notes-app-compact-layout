@@ -8216,6 +8216,58 @@ typePillButtons.forEach(function (pill) {
 // starting value ("Manhwa" - see the <select> in index.html).
 updateTypePillActiveState();
 
+// --- Last-used entry type (per device) ---
+// The only thing remembered: the Type of the last entry added with Add
+// Entry. Cleared on logout/account switch and account deletion (see
+// showAuthOrApp() and removeAppStorageKeys()) so it never carries over
+// between accounts. A missing/invalid value falls back to 'Manhwa'.
+const LAST_ENTRY_TYPE_STORAGE_KEY = 'lastEntryType';
+const DEFAULT_ENTRY_TYPE = 'Manhwa';
+
+function loadLastEntryType() {
+  try {
+    const saved = localStorage.getItem(LAST_ENTRY_TYPE_STORAGE_KEY);
+    if (ENTRY_TYPES.includes(saved)) {
+      return saved;
+    }
+  } catch (error) {
+    // Storage unavailable: use the default.
+  }
+  return DEFAULT_ENTRY_TYPE;
+}
+
+function saveLastEntryType(type) {
+  if (!ENTRY_TYPES.includes(type)) {
+    return;
+  }
+  try {
+    localStorage.setItem(LAST_ENTRY_TYPE_STORAGE_KEY, type);
+  } catch (error) {
+    // Storage unavailable: just not remembered.
+  }
+}
+
+// Sets the Add Entry form's Type (select, pills, and which progress/
+// Author fields show) without touching any other field.
+function applyAddFormEntryType(type) {
+  typeInput.value = type;
+  updateProgressFieldsVisibility(type, addFormProgressFields);
+  updateAuthorFieldVisibility(type, authorInput);
+  updateTypePillActiveState();
+}
+
+// Forgets the saved type and puts the form back on the default.
+function clearLastEntryType() {
+  try {
+    localStorage.removeItem(LAST_ENTRY_TYPE_STORAGE_KEY);
+  } catch (error) {
+    // Storage unavailable: nothing to remove.
+  }
+  applyAddFormEntryType(DEFAULT_ENTRY_TYPE);
+}
+
+applyAddFormEntryType(loadLastEntryType());
+
 // Run this function whenever the button is clicked
 addButton.addEventListener('click', function () {
   const title = titleInput.value;
@@ -8280,6 +8332,7 @@ addButton.addEventListener('click', function () {
     updatedAt: Date.now()
   };
   manhwaEntries.push(newEntry);
+  saveLastEntryType(type);
 
   // Save the new full list to localStorage so the new entry survives
   // a page refresh.
@@ -8296,7 +8349,6 @@ addButton.addEventListener('click', function () {
 
   // Clear the inputs so they're ready for the next entry
   titleInput.value = '';
-  typeInput.value = 'Manhwa';
   authorInput.value = '';
   chapterInput.value = '';
   volumeInput.value = '';
@@ -8305,13 +8357,10 @@ addButton.addEventListener('click', function () {
   linkInput.value = '';
   statusInput.value = 'Reading';
 
-  // Type just got reset to 'Manhwa' above, so put the progress fields
-  // (and the Author field) back to the matching visibility (Chapter #
-  // and Author shown, the rest hidden), and re-highlight the Manhwa
-  // pill to match (see the "Type pills" section above).
-  updateProgressFieldsVisibility('Manhwa', addFormProgressFields);
-  updateAuthorFieldVisibility('Manhwa', authorInput);
-  updateTypePillActiveState();
+  // Type stays on the type just used (remembered above), so the next
+  // entry starts on it; this also re-syncs the pills and which
+  // progress/Author fields show.
+  applyAddFormEntryType(type);
 
   // Empty the tags array back out and redraw the (now empty) chip
   // preview, so the next comic starts with a blank tag list too.
@@ -10014,6 +10063,11 @@ async function showAuthOrApp(session) {
     if (session.user.id === appSessionUserId) {
       return;
     }
+    // Switching straight from another account: forget its last-used
+    // entry type (logout already clears it in the branch below).
+    if (appSessionUserId !== null) {
+      clearLastEntryType();
+    }
     appSessionUserId = session.user.id;
     // A different account than the one these lists belong to - drop
     // them right away instead of showing them until the reload below.
@@ -10063,6 +10117,8 @@ async function showAuthOrApp(session) {
     }
   } else {
     appSessionUserId = null;
+    // Per-account device setting: never carry it into the next login.
+    clearLastEntryType();
     clearUserLists();
     setCoverSyncUser(null);
     libraryLoadState = 'idle';
@@ -10162,7 +10218,43 @@ supabaseClient.auth.onAuthStateChange((event, session) => {
 
 signUpBtn.addEventListener('click', signUp);
 signInBtn.addEventListener('click', signIn);
-logoutBtn.addEventListener('click', signOut);
+
+// --- Log out ---
+// #logoutBtn sits at the top of Settings. It asks "Log out?" first and
+// only calls the existing signOut() above once confirmed.
+const logoutConfirmOverlay = document.getElementById('logoutConfirmOverlay');
+const logoutCancelButton = document.getElementById('logoutCancelButton');
+const logoutConfirmButton = document.getElementById('logoutConfirmButton');
+
+function openLogoutConfirm() {
+  logoutConfirmOverlay.style.display = 'flex';
+  logoutCancelButton.focus();
+}
+
+function closeLogoutConfirm() {
+  logoutConfirmOverlay.style.display = 'none';
+}
+
+logoutBtn.addEventListener('click', openLogoutConfirm);
+logoutCancelButton.addEventListener('click', function () {
+  closeLogoutConfirm();
+  logoutBtn.focus();
+});
+logoutConfirmButton.addEventListener('click', function () {
+  closeLogoutConfirm();
+  signOut();
+});
+// Tapping the dimmed backdrop or pressing Escape counts as Cancel.
+logoutConfirmOverlay.addEventListener('click', function (event) {
+  if (event.target === logoutConfirmOverlay) {
+    closeLogoutConfirm();
+  }
+});
+document.addEventListener('keydown', function (event) {
+  if (event.key === 'Escape' && logoutConfirmOverlay.style.display !== 'none') {
+    closeLogoutConfirm();
+  }
+});
 
 // --- Privacy & Contact ---
 // Opened from the footer link, which shows on both the login screen and
@@ -10781,6 +10873,7 @@ settingsGearPhone.addEventListener('click', showSettingsView);
 // Separate from the main auth listener above, which is unchanged.
 supabaseClient.auth.onAuthStateChange(function (event) {
   if (event === 'SIGNED_OUT') {
+    closeLogoutConfirm();
     closeSettingsView();
   }
 });
@@ -11779,11 +11872,11 @@ const deleteAccountUi = (function () {
   }
 
   // Only this app's own keys: the legacy entries copy, Card Size, Cover
-  // dimming, and Supabase's auth keys (the session plus its
-  // "-code-verifier" / "-user" companions).
+  // dimming, last-used entry type, and Supabase's auth keys (the
+  // session plus its "-code-verifier" / "-user" companions).
   function removeAppStorageKeys() {
     const authKey = getAuthStorageKey();
-    const appKeys = [STORAGE_KEY, CARD_SIZE_STORAGE_KEY, COVER_DIMMING_STORAGE_KEY];
+    const appKeys = [STORAGE_KEY, CARD_SIZE_STORAGE_KEY, COVER_DIMMING_STORAGE_KEY, LAST_ENTRY_TYPE_STORAGE_KEY];
     [window.localStorage, window.sessionStorage].forEach(function (storage) {
       try {
         appKeys.forEach(function (key) {

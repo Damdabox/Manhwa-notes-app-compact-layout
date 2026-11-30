@@ -3963,3 +3963,87 @@ body.private-mode #manhwaList {
     display: inline;
   }
 }
+
+/* --- Settings: Log out ---
+   Standalone red text button at the top of Settings, above (not inside)
+   the sections. Opens the "Log out?" confirmation (see script.js). */
+.settings-logout-button {
+  display: block;
+  background: none;
+  border: none;
+  padding: 10px 0;
+  margin: -10px 0 16px;
+  min-height: 44px;
+  font-size: 16px;
+  color: #ff5c5c;
+  cursor: pointer;
+}
+
+.settings-logout-button:hover {
+  color: #ff8080;
+  text-decoration: underline;
+}
+
+.settings-logout-button:focus-visible {
+  outline: 2px solid #4169e1;
+  outline-offset: 2px;
+}
+
+/* Phone: only on the section list, not on a section's own page, so it
+   never looks like part of the Account page. */
+@media (max-width: 600px) {
+  .settings-view.settings-phone-page-open .settings-logout-button {
+    display: none;
+  }
+}
+
+/* "Log out?" confirmation: a small centered box. */
+.logout-confirm-dialog {
+  max-width: 340px;
+  color: #eee;
+  gap: 16px;
+}
+
+.logout-confirm-title {
+  margin: 0;
+  font-size: 20px;
+}
+
+/* --- Login screen ---
+   One narrow column: Email, Password, then Sign Up (its normal small
+   size) right under Password, then a clear gap and the bigger, blue
+   Log In button. The gap and the different looks keep them apart.
+   #authScreen is shown/hidden by script.js via style.display, which
+   leaves this flex layout in place when shown. */
+#authScreen {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 320px;
+  margin: 40px auto 0;
+}
+
+#authScreen input {
+  padding: 8px;
+  font-size: 16px;
+}
+
+#signUpBtn {
+  align-self: flex-start;
+}
+
+#signInBtn {
+  margin-top: 14px;
+  padding: 12px;
+  font-size: 18px;
+  font-weight: bold;
+  background: #4169e1;
+  color: #fff;
+  border: 1px solid #4169e1;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+#signInBtn:hover {
+  background: #5a7ff0;
+}

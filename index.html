@@ -31,6 +31,9 @@
   <div id="authScreen">
     <input type="email" id="authEmail" placeholder="Email" aria-label="Email">
     <input type="password" id="authPassword" placeholder="Password" aria-label="Password">
+    <!-- Sign Up sits small, right under Password; Log In is the big
+         primary button below it, with a gap between the two so they're
+         hard to mix up (see "Login screen" in style.css). -->
     <button id="signUpBtn" type="button">Sign Up</button>
     <button id="signInBtn" type="button">Log In</button>
     <div id="authError"></div>
@@ -46,9 +49,9 @@
   <div id="appScreen">
 
   <h1>Manhwa Notes App</h1>
-  <button id="logoutBtn" type="button">Log Out</button>
-  <!-- pendingSyncBadge: small "N changes waiting to sync" pill next to
-       Log Out. Filled in and shown/hidden by updatePendingIndicator() in
+  <!-- Log Out lives at the top of Settings now (#logoutBtn there). -->
+  <!-- pendingSyncBadge: small "N changes waiting to sync" pill under
+       the title. Filled in and shown/hidden by updatePendingIndicator() in
        script.js; hidden whenever this user's offline queue is empty. -->
   <span id="pendingSyncBadge" class="pending-sync-badge" role="status" hidden></span>
 
@@ -319,6 +322,10 @@ The End"></textarea>
       <button class="filter-tab" data-filter="Manhwa">Manhwa</button>
       <button class="filter-tab" data-filter="Other Comics">Other Comics</button>
       <button class="filter-tab" data-filter="Videos">Videos</button>
+      <!-- Notes tab (laptop/tablet): shows only Quick Notes, using the
+           same "Notes" filter as the phone Type pill. Hidden on phone by
+           the same rule that hides the other type tabs there. -->
+      <button class="filter-tab" data-filter="Notes">Notes</button>
 
       <!-- Characters tab: instead of filtering the shelf by status
            like every other tab here, this one swaps the whole shelf
@@ -832,11 +839,26 @@ The End"></textarea>
   <div id="settingsView" class="settings-view" style="display: none;">
     <button id="settingsBackButton" type="button" class="back-button">&larr; Back</button>
     <h2 id="settingsHeading" class="settings-heading" tabindex="-1">Settings</h2>
+    <!-- Log out: standalone, above (not inside) the sections. Opens
+         #logoutConfirmOverlay first - see "Log out" in script.js. -->
+    <button id="logoutBtn" type="button" class="settings-logout-button">Log out</button>
     <div class="settings-layout">
       <nav class="settings-sidebar" aria-label="Settings sections">
         <ul id="settingsSectionList" class="settings-section-list"></ul>
       </nav>
       <div id="settingsContent" class="settings-content"></div>
+    </div>
+  </div>
+
+  <!-- "Log out?" confirmation for #logoutBtn. Reuses the modal and the
+       Delete-account dialog's Cancel/confirm button looks. -->
+  <div id="logoutConfirmOverlay" class="modal-overlay" style="display: none;">
+    <div class="modal-box logout-confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="logoutConfirmHeading">
+      <h3 id="logoutConfirmHeading" class="logout-confirm-title">Log out?</h3>
+      <div class="delete-account-actions">
+        <button id="logoutCancelButton" type="button" class="delete-account-cancel-button">Cancel</button>
+        <button id="logoutConfirmButton" type="button" class="delete-account-confirm-button">Log out</button>
+      </div>
     </div>
   </div>
 
