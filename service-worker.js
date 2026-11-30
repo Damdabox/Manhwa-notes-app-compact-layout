@@ -7,7 +7,7 @@
 // `cache: 'no-store'`), and the cache below is only a fallback for when the
 // device is offline. There is no long-term "keep serving old files" cache
 // to go stale, so there's nothing to bump per release.
-const CACHE_NAME = 'manhwa-notes-offline-fallback-v2';
+const CACHE_NAME = 'manhwa-notes-offline-fallback-v3';
 
 self.addEventListener('install', event => {
   self.skipWaiting();

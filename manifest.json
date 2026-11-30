@@ -1,6 +1,6 @@
 {
-  "name": "Manhwa Notes",
-  "short_name": "Manhwa Notes",
+  "name": "Damda",
+  "short_name": "Damda",
   "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
