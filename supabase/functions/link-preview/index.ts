@@ -35,7 +35,12 @@ import { verifyAuth } from "npm:@supabase/server@1/core";
 
 // ---- Configuration ---------------------------------------------------------
 
-const ALLOWED_ORIGIN = "https://damdabox.github.io";
+// Origins allowed to call this function from a browser.
+// "https://damdabox.github.io" is the old address and can be removed later.
+const ALLOWED_ORIGINS: readonly string[] = [
+  "https://getdamda.com",
+  "https://damdabox.github.io",
+];
 
 const MAX_URL_LENGTH = 2048;
 const MAX_REQUEST_BODY_CHARS = 8 * 1024;
@@ -45,8 +50,7 @@ const MAX_HTML_BYTES = 512 * 1024;
 const MAX_TITLE_LENGTH = 200;
 const USER_AGENT = "LinkPreviewBot/1.0";
 
-const corsHeaders: Record<string, string> = {
-  "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
+const baseCorsHeaders: Record<string, string> = {
   // The four headers supabase.functions.invoke always sends, plus the extra ones
   // newer supabase-js versions add (per Supabase's CORS guide). Without those extras
   // the browser preflight would fail on recent SDK versions.
@@ -56,6 +60,18 @@ const corsHeaders: Record<string, string> = {
   "Access-Control-Max-Age": "86400",
   "Vary": "Origin",
 };
+
+/**
+ * CORS headers for one request. Access-Control-Allow-Origin is set only when the
+ * request's Origin exactly matches an entry in ALLOWED_ORIGINS; otherwise it is omitted.
+ */
+function corsHeadersFor(req: Request): Record<string, string> {
+  const origin = req.headers.get("Origin");
+  if (origin !== null && ALLOWED_ORIGINS.includes(origin)) {
+    return { ...baseCorsHeaders, "Access-Control-Allow-Origin": origin };
+  }
+  return { ...baseCorsHeaders };
+}
 
 // ---- Types -----------------------------------------------------------------
 
@@ -103,10 +119,10 @@ function httpStatusDetail(status: number): FailureDetail {
 
 // ---- Helpers: responses & logging ------------------------------------------
 
-function json(body: unknown, status = 200): Response {
+function json(req: Request, body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" },
+    headers: { ...corsHeadersFor(req), "Content-Type": "application/json; charset=utf-8" },
   });
 }
 
@@ -652,10 +668,10 @@ async function buildPreview(
 async function handler(req: Request): Promise<Response> {
   // CORS preflight
   if (req.method === "OPTIONS") {
-    return new Response("ok", { status: 200, headers: corsHeaders });
+    return new Response("ok", { status: 200, headers: corsHeadersFor(req) });
   }
   if (req.method !== "POST") {
-    return json({ error: "method_not_allowed" }, 405);
+    return json(req, { error: "method_not_allowed" }, 405);
   }
 
   // Auth: verify_jwt is ON at the gateway; re-verify here and require a signed-in user.
@@ -663,11 +679,11 @@ async function handler(req: Request): Promise<Response> {
     const { data: auth, error } = await verifyAuth(req, { auth: "user" });
     if (error || !auth?.userClaims?.id || auth.userClaims.role !== "authenticated") {
       logOutcome("unauthorized");
-      return json({ error: "unauthorized" }, 401);
+      return json(req, { error: "unauthorized" }, 401);
     }
   } catch {
     logOutcome("auth_error");
-    return json({ error: "unauthorized" }, 401);
+    return json(req, { error: "unauthorized" }, 401);
   }
 
   // Parse input
@@ -678,23 +694,23 @@ async function handler(req: Request): Promise<Response> {
     rawUrl = (JSON.parse(text) as { url?: unknown })?.url;
   } catch {
     logOutcome("bad_input");
-    return json(result("blocked_url"), 400);
+    return json(req, result("blocked_url"), 400);
   }
   if (typeof rawUrl !== "string") {
     logOutcome("bad_input");
-    return json(result("blocked_url"), 400);
+    return json(req, result("blocked_url"), 400);
   }
 
   const target = validateTargetUrl(rawUrl.trim());
   if (!target) {
     logOutcome("blocked_url");
-    return json(result("blocked_url"), 400);
+    return json(req, result("blocked_url"), 400);
   }
 
   const { preview, detail } = await buildPreview(target);
   const outcome = preview.reason ?? "ok";
   logOutcome(detail ? `${outcome}:${detail}` : outcome);
-  return json(preview, 200);
+  return json(req, preview, 200);
 }
 
 export default {
@@ -704,7 +720,7 @@ export default {
     } catch {
       // Last-resort guard: never let an error escape unhandled.
       logOutcome("internal_error");
-      return json(result("fetch_failed"), 200);
+      return json(req, result("fetch_failed"), 200);
     }
   },
 };

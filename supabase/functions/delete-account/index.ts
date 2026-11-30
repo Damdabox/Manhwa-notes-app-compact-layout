@@ -17,7 +17,7 @@
  *   - Recent sign-in required: the token's `amr` claim must contain a "password" entry
  *     whose timestamp is within the last 10 minutes, and the token's `iat` must be no
  *     older than 24 hours. Otherwise 401 { error: "reauth_required" }.
- *   - POST only (plus OPTIONS preflight). CORS allows a single origin (ALLOWED_ORIGIN).
+ *   - POST only (plus OPTIONS preflight). CORS allows only the origins in ALLOWED_ORIGINS.
  *   - The admin client uses the platform-provided secret key (SUPABASE_SECRET_KEYS, via
  *     createAdminClient). The key is never logged, returned, or sent anywhere except to
  *     this project's own Supabase API.
@@ -44,7 +44,12 @@ import { createAdminClient, verifyAuth } from "npm:@supabase/server@1/core";
 
 // ---- Configuration ---------------------------------------------------------
 
-const ALLOWED_ORIGIN = "https://damdabox.github.io";
+// Origins allowed to call this function from a browser.
+// "https://damdabox.github.io" is the old address and can be removed later.
+const ALLOWED_ORIGINS: readonly string[] = [
+  "https://getdamda.com",
+  "https://damdabox.github.io",
+];
 
 const BUCKET = "images";
 const LIST_PAGE_SIZE = 100;
@@ -54,8 +59,7 @@ const MAX_IAT_AGE_SECONDS = 24 * 60 * 60; // a token issued longer ago than this
 const CLOCK_SKEW_SECONDS = 60; // tolerate small clock differences for tokens "from the future"
 const USER_TABLES = ["Entries", "lists"] as const;
 
-const corsHeaders: Record<string, string> = {
-  "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
+const baseCorsHeaders: Record<string, string> = {
   // Headers supabase.functions.invoke sends, including the extras newer supabase-js adds.
   "Access-Control-Allow-Headers":
     "authorization, apikey, content-type, x-client-info, x-retry-count, traceparent, tracestate, baggage",
@@ -63,6 +67,18 @@ const corsHeaders: Record<string, string> = {
   "Access-Control-Max-Age": "86400",
   "Vary": "Origin",
 };
+
+/**
+ * CORS headers for one request. Access-Control-Allow-Origin is set only when the
+ * request's Origin exactly matches an entry in ALLOWED_ORIGINS; otherwise it is omitted.
+ */
+function corsHeadersFor(req: Request): Record<string, string> {
+  const origin = req.headers.get("Origin");
+  if (origin !== null && ALLOWED_ORIGINS.includes(origin)) {
+    return { ...baseCorsHeaders, "Access-Control-Allow-Origin": origin };
+  }
+  return { ...baseCorsHeaders };
+}
 
 // ---- Helpers ---------------------------------------------------------------
 
@@ -76,10 +92,10 @@ type Outcome =
   | "db_cleanup_warning"
   | "internal_error";
 
-function json(body: unknown, status = 200): Response {
+function json(req: Request, body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { ...corsHeaders, "Content-Type": "application/json; charset=utf-8" },
+    headers: { ...corsHeadersFor(req), "Content-Type": "application/json; charset=utf-8" },
   });
 }
 
@@ -92,9 +108,9 @@ function logOutcome(outcome: Outcome): void {
   }
 }
 
-function fail(outcome: Exclude<Outcome, "ok">, status: number): Response {
+function fail(req: Request, outcome: Exclude<Outcome, "ok">, status: number): Response {
   logOutcome(outcome);
-  return json({ error: outcome }, status);
+  return json(req, { error: outcome }, status);
 }
 
 type AdminClient = ReturnType<typeof createAdminClient>;
@@ -174,10 +190,10 @@ async function ensureRowsGone(admin: AdminClient, userId: string): Promise<void>
 
 async function handler(req: Request): Promise<Response> {
   if (req.method === "OPTIONS") {
-    return new Response("ok", { status: 200, headers: corsHeaders });
+    return new Response("ok", { status: 200, headers: corsHeadersFor(req) });
   }
   if (req.method !== "POST") {
-    return fail("method_not_allowed", 405);
+    return fail(req, "method_not_allowed", 405);
   }
   // The request body is intentionally never read.
 
@@ -191,7 +207,7 @@ async function handler(req: Request): Promise<Response> {
       auth.userClaims?.role !== "authenticated" ||
       auth.jwtClaims?.sub !== id
     ) {
-      return fail("unauthorized", 401);
+      return fail(req, "unauthorized", 401);
     }
 
     // Recent sign-in check.
@@ -213,12 +229,12 @@ async function handler(req: Request): Promise<Response> {
     );
 
     if (!hasRecentPasswordSignIn || !isRecent(auth.jwtClaims?.iat, MAX_IAT_AGE_SECONDS)) {
-      return fail("reauth_required", 401);
+      return fail(req, "reauth_required", 401);
     }
 
     userId = id;
   } catch {
-    return fail("unauthorized", 401);
+    return fail(req, "unauthorized", 401);
   }
 
   // Admin client from the platform-provided secret key (SUPABASE_SECRET_KEYS["default"]).
@@ -227,7 +243,7 @@ async function handler(req: Request): Promise<Response> {
     admin = createAdminClient();
   } catch {
     // Missing env — do not log or return any detail about keys.
-    return fail("internal_error", 500);
+    return fail(req, "internal_error", 500);
   }
 
   // 2a. Storage first. On any failure, stop WITHOUT deleting the user.
@@ -235,15 +251,15 @@ async function handler(req: Request): Promise<Response> {
     const paths = await listUserFiles(admin, userId);
     if (paths.length > 0) await removeFiles(admin, paths);
   } catch {
-    return fail("storage_cleanup_failed", 500);
+    return fail(req, "storage_cleanup_failed", 500);
   }
 
   // 2b. Delete the auth user.
   try {
     const { error } = await admin.auth.admin.deleteUser(userId);
-    if (error) return fail("user_delete_failed", 500);
+    if (error) return fail(req, "user_delete_failed", 500);
   } catch {
-    return fail("user_delete_failed", 500);
+    return fail(req, "user_delete_failed", 500);
   }
 
   // 2c. Verify database rows are gone; remove any leftovers explicitly.
@@ -253,11 +269,11 @@ async function handler(req: Request): Promise<Response> {
     await ensureRowsGone(admin, userId);
   } catch {
     logOutcome("db_cleanup_warning");
-    return json({ ok: true }, 200);
+    return json(req, { ok: true }, 200);
   }
 
   logOutcome("ok");
-  return json({ ok: true }, 200);
+  return json(req, { ok: true }, 200);
 }
 
 export default {
@@ -266,7 +282,7 @@ export default {
       return await handler(req);
     } catch {
       // Last-resort guard: never let an error escape unhandled.
-      return fail("internal_error", 500);
+      return fail(req, "internal_error", 500);
     }
   },
 };
