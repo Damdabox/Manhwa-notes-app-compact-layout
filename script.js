@@ -12003,3 +12003,47 @@ const deleteAccountUi = (function () {
     onLeave: onLeave
   };
 })();
+
+// --- Scroll to top ---
+// The page itself (the window) is what scrolls in every tab, so this
+// watches window.scrollY. The button fades in once you're about one
+// screen down and scrolls back up smoothly (or jumps, if the system's
+// "reduce motion" setting is on). While hidden it's taken out of the
+// tab order and hidden from screen readers.
+(function () {
+  const button = document.getElementById('scrollTopButton');
+  if (!button) return;
+
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let ticking = false;
+
+  function update() {
+    ticking = false;
+    const show = window.scrollY > window.innerHeight;
+    if (show === button.classList.contains('is-visible')) return;
+    button.classList.toggle('is-visible', show);
+    button.tabIndex = show ? 0 : -1;
+    if (show) {
+      button.removeAttribute('aria-hidden');
+    } else {
+      if (document.activeElement === button) button.blur();
+      button.setAttribute('aria-hidden', 'true');
+    }
+  }
+
+  function requestUpdate() {
+    if (!ticking) {
+      ticking = true;
+      window.requestAnimationFrame(update);
+    }
+  }
+
+  window.addEventListener('scroll', requestUpdate, { passive: true });
+  window.addEventListener('resize', requestUpdate);
+
+  button.addEventListener('click', function () {
+    window.scrollTo({ top: 0, behavior: reduceMotion.matches ? 'auto' : 'smooth' });
+  });
+
+  update();
+})();

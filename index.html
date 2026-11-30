@@ -1031,6 +1031,13 @@ The End"></textarea>
     </div>
   </div>
 
+  <!-- Scroll-to-top button: bottom-left, hidden until the page has been
+       scrolled about one screen down. See "Scroll to top" at the bottom
+       of script.js and ".scroll-top-button" in style.css. -->
+  <button type="button" id="scrollTopButton" class="scroll-top-button" aria-label="Scroll to top" title="Scroll to top" tabindex="-1" aria-hidden="true">
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+  </button>
+
   <!-- syncErrorBanner: small banner pinned to the top of the screen,
        hidden by default. showSyncBanner() in script.js fills in the
        message and shows it when a sync fails (saved on this device, or
