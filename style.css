@@ -4009,6 +4009,26 @@ body.private-mode #manhwaList {
   font-size: 20px;
 }
 
+/* "Delete this entry?" popup: same box as Log out, plus the entry's
+   title (long words wrap instead of widening the box) and a red
+   Delete button. Cancel stays the blue, primary one. */
+.delete-entry-confirm-message {
+  margin: 0;
+  color: #ccc;
+  overflow-wrap: anywhere;
+}
+
+.delete-entry-confirm-button {
+  background: #c0392b;
+  color: #fff;
+  border-color: #c0392b;
+}
+
+.delete-entry-confirm-button:hover:not(:disabled) {
+  background: #d9483a;
+  border-color: #d9483a;
+}
+
 /* --- Login screen ---
    One narrow column: Email, Password, then Sign Up (its normal small
    size) right under Password, then a clear gap and the bigger, blue

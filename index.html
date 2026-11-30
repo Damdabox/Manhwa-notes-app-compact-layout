@@ -862,6 +862,21 @@ The End"></textarea>
     </div>
   </div>
 
+  <!-- "Delete this entry?" confirmation for the trash button on entry
+       cards (not Quick Notes). Same look as the Log out popup above.
+       The message (with the entry's title) is filled in by
+       openDeleteEntryConfirm() in script.js. -->
+  <div id="deleteEntryConfirmOverlay" class="modal-overlay" style="display: none;">
+    <div class="modal-box logout-confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="deleteEntryConfirmHeading" aria-describedby="deleteEntryConfirmMessage">
+      <h3 id="deleteEntryConfirmHeading" class="logout-confirm-title">Delete this entry?</h3>
+      <p id="deleteEntryConfirmMessage" class="delete-entry-confirm-message"></p>
+      <div class="delete-account-actions">
+        <button id="deleteEntryCancelButton" type="button" class="delete-account-cancel-button">Cancel</button>
+        <button id="deleteEntryConfirmButton" type="button" class="delete-account-confirm-button delete-entry-confirm-button">Delete</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Quick Note modal: a POPUP, not a page. The key difference from
        #detailView above is where it sits and what it covers. #detailView
        is a full replacement for #libraryView - showDetailView() hides

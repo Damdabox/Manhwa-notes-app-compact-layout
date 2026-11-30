@@ -5547,6 +5547,25 @@ function buildEntryActions(entry, onEditClick) {
   deleteButton.title = 'Delete';
   deleteButton.setAttribute('aria-label', 'Delete');
   deleteButton.addEventListener('click', function () {
+    // Quick Notes keep their old one-tap delete (no popup); every
+    // other entry asks "Delete this entry?" first - see
+    // openDeleteEntryConfirm() in the "Delete entry confirmation"
+    // section below. Only its Delete button calls deleteEntryNow().
+    if (entry.type === 'Note') {
+      deleteEntryNow(entry);
+      return;
+    }
+    openDeleteEntryConfirm(entry, deleteButton);
+  });
+  actionsRow.appendChild(deleteButton);
+
+  return actionsRow;
+}
+
+// The trash button's delete, unchanged - just moved out of the click
+// handler so the confirmation popup can call it.
+function deleteEntryNow(entry) {
+  {
     // "entry" here is the exact same object that lives inside
     // manhwaEntries (filter() doesn't copy objects, it just picks
     // which ones to include). So indexOf() finds its real position
@@ -5598,11 +5617,85 @@ function buildEntryActions(entry, onEditClick) {
 
     // Redraw the shelf so the deleted card disappears immediately
     renderList();
-  });
-  actionsRow.appendChild(deleteButton);
-
-  return actionsRow;
+  }
 }
+
+// --- Delete entry confirmation ---
+// "Delete this entry?" popup in front of the trash button (comics and
+// Videos; Quick Notes skip it). Same look as the "Log out?" popup.
+// Cancel, the backdrop and Escape all close it without deleting.
+const deleteEntryConfirmOverlay = document.getElementById('deleteEntryConfirmOverlay');
+const deleteEntryConfirmMessage = document.getElementById('deleteEntryConfirmMessage');
+const deleteEntryCancelButton = document.getElementById('deleteEntryCancelButton');
+const deleteEntryConfirmButton = document.getElementById('deleteEntryConfirmButton');
+const DELETE_ENTRY_TITLE_MAX = 60;
+// Ignore Delete for a moment after the popup opens, so a double tap
+// on the trash button can't land on Delete by accident.
+const DELETE_ENTRY_ARM_DELAY_MS = 500;
+let deleteEntryPending = null;
+let deleteEntryReturnFocus = null;
+let deleteEntryOpenedAt = 0;
+
+function openDeleteEntryConfirm(entry, returnFocusTo) {
+  const rawTitle = (entry.title || '').trim();
+  let message;
+  if (rawTitle) {
+    const shown = rawTitle.length > DELETE_ENTRY_TITLE_MAX
+      ? rawTitle.slice(0, DELETE_ENTRY_TITLE_MAX - 1).trimEnd() + '\u2026'
+      : rawTitle;
+    message = 'Delete \u201c' + shown + '\u201d?';
+  } else {
+    message = 'Delete this entry?';
+  }
+  // textContent, never innerHTML: the title is user-typed.
+  deleteEntryConfirmMessage.textContent = message;
+  deleteEntryConfirmMessage.title = rawTitle;
+
+  deleteEntryPending = entry;
+  deleteEntryReturnFocus = returnFocusTo || null;
+  deleteEntryOpenedAt = Date.now();
+  deleteEntryConfirmOverlay.style.display = 'flex';
+  deleteEntryCancelButton.focus();
+}
+
+function closeDeleteEntryConfirm() {
+  deleteEntryConfirmOverlay.style.display = 'none';
+  deleteEntryPending = null;
+  const target = deleteEntryReturnFocus;
+  deleteEntryReturnFocus = null;
+  if (target && target.isConnected) {
+    target.focus();
+  }
+}
+
+deleteEntryCancelButton.addEventListener('click', closeDeleteEntryConfirm);
+deleteEntryConfirmButton.addEventListener('click', function () {
+  if (Date.now() - deleteEntryOpenedAt < DELETE_ENTRY_ARM_DELAY_MS) {
+    return;
+  }
+  const entry = deleteEntryPending;
+  deleteEntryReturnFocus = null;
+  closeDeleteEntryConfirm();
+  if (!entry) {
+    return;
+  }
+  // A sync while the popup was open may have swapped in a fresh copy
+  // of this entry, or removed it. Delete the live one, or nothing.
+  const live = manhwaEntries.indexOf(entry) !== -1 ? entry : findEntryById(entry.id);
+  if (live) {
+    deleteEntryNow(live);
+  }
+});
+deleteEntryConfirmOverlay.addEventListener('click', function (event) {
+  if (event.target === deleteEntryConfirmOverlay) {
+    closeDeleteEntryConfirm();
+  }
+});
+document.addEventListener('keydown', function (event) {
+  if (event.key === 'Escape' && deleteEntryConfirmOverlay.style.display !== 'none') {
+    closeDeleteEntryConfirm();
+  }
+});
 
 // Fills in one Private-mode row for a comic: the title, given most of
 // the row's width (see ".private-row-title" in style.css), and the
