@@ -10143,21 +10143,61 @@ const signInBtn = document.getElementById('signInBtn');
 const logoutBtn = document.getElementById('logoutBtn');
 const authError = document.getElementById('authError');
 
+const signUpSent = document.getElementById('signUpSent');
+const signUpSentEmail = document.getElementById('signUpSentEmail');
+const signUpSentBackBtn = document.getElementById('signUpSentBackBtn');
+
+// "Check your email" after a sign-up Supabase accepted. Shown the same
+// way for new and existing emails (Supabase answers both alike on
+// purpose). textContent keeps the email as plain text.
+function showSignUpSent(email) {
+  signUpSentEmail.textContent = email;
+  signUpSent.hidden = false;
+  authScreen.classList.add('is-signup-sent');
+  signUpSent.querySelector('.signup-sent-title').focus();
+}
+
+function hideSignUpSent() {
+  if (signUpSent.hidden) {
+    return;
+  }
+  signUpSent.hidden = true;
+  signUpSentEmail.textContent = '';
+  authScreen.classList.remove('is-signup-sent');
+}
+
 async function signUp() {
+  // Ignore extra clicks while a sign-up request is already running.
+  if (signUpBtn.disabled) {
+    return;
+  }
   authError.textContent = '';
-  const { error } = await supabaseClient.auth.signUp({
-    email: authEmail.value,
-    password: authPassword.value,
-    options: {
-      emailRedirectTo: window.location.origin + window.location.pathname
-    }
-  });
+  const email = authEmail.value;
+  signUpBtn.disabled = true;
+  let error;
+  try {
+    ({ error } = await supabaseClient.auth.signUp({
+      email: email,
+      password: authPassword.value,
+      options: {
+        emailRedirectTo: window.location.origin + window.location.pathname
+      }
+    }));
+  } finally {
+    signUpBtn.disabled = false;
+  }
   if (error) {
     authError.textContent = error.message;
     return;
   }
-  console.log('Signed up successfully');
+  authPassword.value = '';
+  showSignUpSent(email.trim());
 }
+
+signUpSentBackBtn.addEventListener('click', () => {
+  hideSignUpSent();
+  authPassword.focus();
+});
 
 async function signIn() {
   authError.textContent = '';
@@ -10250,6 +10290,7 @@ async function showAuthOrApp(session) {
     clearUserLists();
     setCoverSyncUser(null);
     libraryLoadState = 'idle';
+    hideSignUpSent();
     authScreen.style.display = '';
     appScreen.style.display = 'none';
   }

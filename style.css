@@ -4074,6 +4074,54 @@ body.private-mode #manhwaList {
   background: #5a7ff0;
 }
 
+#signUpBtn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* "Check your email" after sign-up: it takes the form's place in the
+   same narrow column (script.js adds .is-signup-sent). */
+#authScreen.is-signup-sent > :not(#signUpSent) {
+  display: none;
+}
+
+.signup-sent[hidden] {
+  display: none;
+}
+
+.signup-sent-title {
+  margin: 0 0 10px;
+  font-size: 22px;
+  outline: none;
+}
+
+.signup-sent-text {
+  margin: 0 0 18px;
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+/* Long emails wrap instead of pushing the column wider on phones. */
+#signUpSentEmail {
+  overflow-wrap: anywhere;
+}
+
+#signUpSentBackBtn {
+  width: 100%;
+  padding: 12px;
+  font-size: 18px;
+  font-weight: bold;
+  background: #4169e1;
+  color: #fff;
+  border: 1px solid #4169e1;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+#signUpSentBackBtn:hover {
+  background: #5a7ff0;
+}
+
 /* Scroll-to-top button (see "Scroll to top" at the bottom of script.js).
    Bottom-LEFT so it never meets the phone "+" button (bottom-right).
    z-index 800 keeps it under the "+" (900) and every overlay, sheet and

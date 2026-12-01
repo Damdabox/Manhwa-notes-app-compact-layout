@@ -40,6 +40,14 @@
     <!-- authNotice: one-time "Your account has been deleted." after
          Settings > Account > Delete my account. Filled in by script.js. -->
     <p id="authNotice" class="auth-notice" role="status" aria-live="polite" hidden></p>
+    <!-- signUpSent: replaces the form after a sign-up Supabase accepted.
+         script.js adds .is-signup-sent to #authScreen to swap them and
+         fills #signUpSentEmail with textContent (never HTML). -->
+    <div id="signUpSent" class="signup-sent" role="status" aria-live="polite" hidden>
+      <h2 class="signup-sent-title" tabindex="-1">Check your email</h2>
+      <p class="signup-sent-text">We sent a confirmation link to <strong id="signUpSentEmail"></strong>. Open it to finish creating your Damda account. The email comes from Damda and may take a minute to arrive. If you don't see it, check your spam or junk folder.</p>
+      <button id="signUpSentBackBtn" type="button">Back to log in</button>
+    </div>
   </div>
 
   <!-- appScreen: wraps the entire existing app (everything that used to
