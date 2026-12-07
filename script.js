@@ -3824,7 +3824,9 @@ function forgetCachedImageUrl(comicId) {
 // (entry.thumbnailUrl), shown only when the user hasn't picked their own
 // cover (hasImage). YouTube links are worked out locally with no network
 // call; anything else asks the "link-preview" Edge Function, always
-// through the polite queue (spacing, limits, backoff). All three
+// through the polite queue (spacing, limits, backoff). YouTube links
+// never go to that function: Bulk Add's title lookup for them asks
+// YouTube's oEmbed endpoint instead, through the same queue. All three
 // fields below are optional, so older entries stay valid:
 //   thumbnailUrl      - the thumbnail image (https)
 //   thumbnailForLink  - the link that thumbnailUrl belongs to
@@ -3910,6 +3912,92 @@ function getYouTubeThumbnail(link) {
   return 'https://i.ytimg.com/vi/' + id + '/mqdefault.jpg';
 }
 
+const YOUTUBE_HOSTS = ['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com', 'youtu.be'];
+const YOUTUBE_OEMBED_TIMEOUT_MS = 6000;
+
+// Pure: true for any link on a YouTube host (video or not). These never
+// go to the link-preview Edge Function; see fetchYouTubeTitleViaOembed().
+function isYouTubeLink(link) {
+  try {
+    return YOUTUBE_HOSTS.indexOf(new URL(link).hostname.toLowerCase().replace(/\.$/, '')) !== -1;
+  } catch (err) {
+    return false;
+  }
+}
+
+// Titles that say nothing about the video: consent/bot/error pages and
+// bare site names. Compared lowercase with surrounding punctuation removed.
+const GENERIC_PAGE_TITLES = [
+  'youtube', 'before you continue to youtube', 'just a moment', 'attention required',
+  'access denied', '403 forbidden', '404', '404 not found', 'not found', 'error',
+  'robot check', 'verify you are human'
+];
+
+// true if title is worth replacing a temporary "Video from ..." title with.
+function isUsablePageTitle(title, link) {
+  if (typeof title !== 'string') {
+    return false;
+  }
+  const core = title.toLowerCase()
+    .replace(/^[\s\p{P}\p{S}]+|[\s\p{P}\p{S}]+$/gu, '')
+    .replace(/\s+/g, ' ');
+  if (!core || GENERIC_PAGE_TITLES.indexOf(core) !== -1) {
+    return false;
+  }
+  try {
+    const host = new URL(link).hostname.toLowerCase().replace(/\.$/, '');
+    if (core === host || core === host.replace(/^www\./, '')) {
+      return false;
+    }
+  } catch (err) {
+    // No usable host to compare against: the checks above are enough.
+  }
+  return true;
+}
+
+// YouTube's oEmbed endpoint, asked straight from the browser. Same rules
+// and return shape as fetchThumbnailViaFunction(), and likewise only ever
+// called by the polite queue. Never throws. A found title comes back with
+// the locally worked-out thumbnail (so the queue treats it as a success);
+// anything else - CORS block, network error, timeout, non-OK, non-JSON,
+// missing or generic title - is a 'transient' failure with normal backoff.
+async function fetchYouTubeTitleViaOembed(link) {
+  if (!navigator.onLine || !(await isLoggedInForThumbnails())) {
+    return { thumbnailUrl: null, failure: 'skip', reason: null };
+  }
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(function () { controller.abort(); }, YOUTUBE_OEMBED_TIMEOUT_MS) : null;
+  try {
+    const response = await fetch(
+      'https://www.youtube.com/oembed?url=' + encodeURIComponent(link) + '&format=json',
+      { credentials: 'omit', referrerPolicy: 'no-referrer', signal: controller ? controller.signal : undefined }
+    );
+    if (response.status === 429) {
+      return { thumbnailUrl: null, failure: 'rate_limited', reason: 'rate_limited' };
+    }
+    const contentType = response.headers.get('content-type') || '';
+    if (!response.ok || contentType.indexOf('json') === -1) {
+      return { thumbnailUrl: null, failure: 'transient', reason: 'oembed_error' };
+    }
+    const data = await response.json();
+    const title = data && typeof data.title === 'string' ? data.title.trim() : '';
+    if (!isUsablePageTitle(title, link)) {
+      return { thumbnailUrl: null, failure: 'transient', reason: 'no_title' };
+    }
+    const thumbnailUrl = getYouTubeThumbnail(link);
+    if (thumbnailUrl) {
+      return { thumbnailUrl: thumbnailUrl, failure: null, reason: null, title: title };
+    }
+    // A YouTube page with a title but no single video (e.g. a playlist).
+    return { thumbnailUrl: null, failure: 'permanent', reason: 'no_image', title: title };
+  } catch (err) {
+    const timedOut = err && err.name === 'AbortError';
+    return { thumbnailUrl: null, failure: 'transient', reason: timedOut ? 'timeout' : 'network' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function isLoggedInForThumbnails() {
   try {
     const { data: { session } } = await supabaseClient.auth.getSession();
@@ -3921,8 +4009,11 @@ async function isLoggedInForThumbnails() {
 
 // Asks the link-preview Edge Function. Never throws. Only ever called by
 // the polite queue below (runThumbnailQueueItem), never directly. Returns
-//   { thumbnailUrl: string|null, failure: string|null, reason: string|null }
-// thumbnailUrl is only set if isSafeThumbnailUrl() passes. failure is:
+//   { thumbnailUrl: string|null, failure: string|null, reason: string|null,
+//     title: string|null }
+// thumbnailUrl is only set if isSafeThumbnailUrl() passes. title is the
+// page title the function found (any answer that reached it), used by
+// Bulk Add's temporary video titles. failure is:
 //   null          - success (thumbnailUrl set)
 //   'permanent'   - this page won't have one (blocked_url, not_html, no_image)
 //   'transient'   - timeout, fetch_failed, network or function error
@@ -3976,16 +4067,17 @@ async function fetchThumbnailViaFunction(link) {
       return { thumbnailUrl: null, failure: 'transient', reason: status ? 'function_error' : 'network' };
     }
 
+    const title = data && typeof data.title === 'string' ? data.title : null;
     if (data && isSafeThumbnailUrl(data.thumbnailUrl)) {
-      return { thumbnailUrl: data.thumbnailUrl, failure: null, reason: null };
+      return { thumbnailUrl: data.thumbnailUrl, failure: null, reason: null, title: title };
     }
     const reason = data && data.reason;
     if (reason === 'no_image' || reason === 'not_html' || reason === 'blocked_url') {
-      return { thumbnailUrl: null, failure: 'permanent', reason: reason };
+      return { thumbnailUrl: null, failure: 'permanent', reason: reason, title: title };
     }
     if (data && !reason) {
       // Answered fine, but the thumbnail wasn't a usable https image.
-      return { thumbnailUrl: null, failure: 'permanent', reason: 'no_image' };
+      return { thumbnailUrl: null, failure: 'permanent', reason: 'no_image', title: title };
     }
     return { thumbnailUrl: null, failure: 'transient', reason: reason || 'function_error' };
   } catch (err) {
@@ -4208,12 +4300,14 @@ let thumbnailQueuePausedUntil = 0;
 let thumbnailConsecutiveErrors = 0;
 let thumbnailQueueGeneration = 0;
 
-// Returns a promise for { thumbnailUrl, definitive } - the same promise
+// Returns a promise for { thumbnailUrl, definitive, title? } - the same promise
 // for every caller asking about the same URL. Resolves with "retry
 // later" straight away if the URL is on hold or today's limit is used up.
 function queueThumbnailLookup(link) {
   const urlKey = normalizeThumbnailLookupUrl(link);
-  const host = getThumbnailLookupHost(urlKey);
+  // YouTube links are all asked at www.youtube.com (oEmbed), so they
+  // share one host for spacing, youtu.be included.
+  const host = isYouTubeLink(link) ? 'youtube.com' : getThumbnailLookupHost(urlKey);
   if (!urlKey || !host) {
     return Promise.resolve(THUMBNAIL_RETRY_LATER);
   }
@@ -4317,7 +4411,9 @@ async function runThumbnailQueueItem(item) {
 
   let requeued = false;
   try {
-    const outcome = await fetchThumbnailViaFunction(item.link);
+    const outcome = isYouTubeLink(item.link)
+      ? await fetchYouTubeTitleViaOembed(item.link)
+      : await fetchThumbnailViaFunction(item.link);
     // Logged out / switched account meanwhile: resetThumbnailQueue()
     // already answered this item; don't write into the new user's records.
     if (generation !== thumbnailQueueGeneration) {
@@ -4327,11 +4423,11 @@ async function runThumbnailQueueItem(item) {
       thumbnailConsecutiveErrors = 0;
       forgetThumbnailLookupFailure(item.urlKey);
       thumbnailResultsByUrl.set(item.urlKey, outcome.thumbnailUrl);
-      item.resolve({ thumbnailUrl: outcome.thumbnailUrl, definitive: true });
+      item.resolve({ thumbnailUrl: outcome.thumbnailUrl, definitive: true, title: outcome.title || null });
     } else if (outcome.failure === 'permanent') {
       thumbnailConsecutiveErrors = 0;
       recordThumbnailLookupFailure(item.urlKey, outcome.reason, true);
-      item.resolve({ thumbnailUrl: null, definitive: true });
+      item.resolve({ thumbnailUrl: null, definitive: true, title: outcome.title || null });
     } else if (outcome.failure === 'rate_limited') {
       // Not this link's fault: put it back first in line and pause everything.
       thumbnailConsecutiveErrors = 0;
@@ -4508,6 +4604,45 @@ function scheduleThumbnailResolve(entry) {
   setTimeout(function () {
     resolveThumbnailForEntry(entry);
   }, 0);
+}
+
+// Bulk Add (Videos): a link pasted with no title gets a temporary one
+// ("Video from example.com"). This asks the polite queue for the page
+// (a non-YouTube link already queued for its thumbnail shares that same
+// request) and swaps in the page's real title - but only if the title
+// is still the temporary one and the link hasn't changed, so anything
+// the user typed meanwhile wins. Never throws.
+async function resolvePreviewTitleForEntry(entryId, link, temporaryTitle) {
+  try {
+    const result = await queueThumbnailLookup(link);
+    const title = typeof (result && result.title) === 'string'
+      ? result.title.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
+      : '';
+    const current = findEntryById(entryId);
+    if (!isUsablePageTitle(title, link) || !current || accountDeletionInProgress ||
+        current.title !== temporaryTitle || getValidVideoLink(current.link) !== link) {
+      return;
+    }
+    // Open in an edit form right now: leave it, so saving that form
+    // can't quietly undo (or be undone by) this swap.
+    if ((entryBeingEdited && entryBeingEdited.id === entryId) ||
+        (currentDetailEntry && currentDetailEntry.id === entryId && detailEditForm.style.display !== 'none')) {
+      return;
+    }
+    // Like thumbnails, no touchEntry(): the shelf order stays put.
+    current.title = title;
+    saveToStorage();
+    syncEntryToSupabase(current);
+    if (currentDetailEntry && currentDetailEntry.id === entryId) {
+      detailTitle.textContent = title;
+    }
+    // Don't redraw under someone's open inline edit; the next redraw shows it.
+    if (entryBeingEdited === null) {
+      renderList();
+    }
+  } catch (err) {
+    console.warn('Could not fetch preview title:', err);
+  }
 }
 
 // --- Thumbnail backfill (existing entries) ---
@@ -8989,13 +9124,195 @@ function parseBulkTitles(rawText) {
   return titles;
 }
 
+// --- Bulk Add: Videos (links) ---
+// Videos only - Manhwa/Other Comics keep using parseBulkTitles() above.
+// Works through each blank-line-separated block a line at a time:
+//   - a line with an https link becomes ONE video. Text before the link
+//     on that line ("My video - https://...") is its title; if there is
+//     none, text lines just above it in the same block are used instead
+//     ("My video" on one line, the link on the next).
+//   - text that never gets a link (end of its block) is skipped.
+// Returns { videos: [{ link, title }], noLinkLines: [string] }.
+// title is '' when none was given (the caller makes a temporary one).
+const BULK_VIDEO_LIMIT = 25;
+
+function parseBulkVideoLinks(rawText) {
+  const videos = [];
+  const noLinkLines = [];
+  rawText.replace(/\r\n/g, '\n').split(/\n\s*\n+/).forEach(function (block) {
+    let pendingText = [];
+    block.split('\n').forEach(function (rawLine) {
+      const line = rawLine.trim();
+      if (line === '') {
+        return;
+      }
+      const match = /https:\/\/\S+/i.exec(line);
+      // Trailing punctuation from a sentence/bracket isn't part of the link.
+      const candidate = match ? match[0].replace(/[.,;:!?)\]}>'"]+$/, '') : '';
+      // Same check thumbnails use: https, a real host name, no
+      // localhost/IP addresses. Then saved exactly as a single video
+      // saves its link (getValidVideoLink() is safeUrl() + "it parses").
+      const link = isSafeThumbnailUrl(candidate) ? getValidVideoLink(candidate) : '';
+      if (!link) {
+        pendingText.push(line);
+        return;
+      }
+      // Text before the link, minus a trailing "-", ":" or "|" separator.
+      let title = line.slice(0, match.index).replace(/[\s\-–—:|]+$/, '').trim();
+      if (title === '' && pendingText.length > 0) {
+        title = pendingText.join(' ');
+      }
+      pendingText = [];
+      videos.push({ link: link, title: title });
+    });
+    // Text with no link after it in this block: listed line by line.
+    pendingText.forEach(function (line) {
+      noLinkLines.push(line);
+    });
+  });
+  return { videos: videos, noLinkLines: noLinkLines };
+}
+
+// "Video from example.com" - the site name, without "www.".
+function makeTemporaryVideoTitle(link) {
+  if (isYouTubeLink(link)) {
+    return 'YouTube video';
+  }
+  try {
+    return 'Video from ' + new URL(link).hostname.replace(/^www\./i, '');
+  } catch (err) {
+    return 'Video';
+  }
+}
+
+function pluralize(count, word) {
+  return count + ' ' + word + (count === 1 ? '' : 's');
+}
+
+// The Videos version of "Add All". Same entry shape, save, sync and
+// reset as the titles version below; only the parsing, duplicate rule
+// (same link, not same title) and finish message differ.
+function addBulkVideos(chosenStatus) {
+  const parsed = parseBulkVideoLinks(bulkAddTextarea.value);
+
+  if (parsed.videos.length === 0 && parsed.noLinkLines.length === 0) {
+    alert('Paste at least one link before clicking "Add All".');
+    return;
+  }
+
+  // Duplicate = same link once normalized (no #fragment, any case host,
+  // no trailing slash) - the same "same page" rule the thumbnail code uses.
+  const existingLinkKeys = new Set();
+  manhwaEntries.forEach(function (entry) {
+    const key = normalizeThumbnailLookupUrl(getValidVideoLink(entry.link));
+    if (key) {
+      existingLinkKeys.add(key);
+    }
+  });
+
+  const skippedDuplicates = [];
+  const toAdd = [];
+  let leftOut = 0;
+  parsed.videos.forEach(function (video) {
+    const key = normalizeThumbnailLookupUrl(video.link);
+    if (existingLinkKeys.has(key)) {
+      skippedDuplicates.push(video.link);
+      return;
+    }
+    // Also catches a link pasted twice in this same batch.
+    existingLinkKeys.add(key);
+    if (toAdd.length >= BULK_VIDEO_LIMIT) {
+      leftOut++;
+      return;
+    }
+    toAdd.push(video);
+  });
+
+  const addedEntries = [];
+  const temporaryTitles = [];
+  toAdd.forEach(function (video) {
+    const temporaryTitle = video.title ? '' : makeTemporaryVideoTitle(video.link);
+    const newEntry = {
+      id: generateComicId(),
+      title: video.title || temporaryTitle,
+      type: 'Videos',
+      author: '',
+      chapter: '',
+      volume: '',
+      page: '',
+      episode: '',
+      link: video.link,
+      status: chosenStatus,
+      rating: null,
+      tags: [],
+      notes: '',
+      scenes: [],
+      characters: [],
+      hasImage: false,
+      updatedAt: Date.now()
+    };
+    manhwaEntries.push(newEntry);
+    addedEntries.push(newEntry);
+    temporaryTitles.push(temporaryTitle);
+  });
+
+  if (addedEntries.length > 0) {
+    saveLastEntryType('Videos');
+    // Saved and shown straight away (normal placeholder covers); the
+    // thumbnails and any real titles follow in the background through
+    // the polite queue.
+    saveToStorage();
+    addedEntries.forEach(syncEntryToSupabase);
+    renderList();
+    addedEntries.forEach(function (entry, i) {
+      scheduleThumbnailResolve(entry);
+      if (temporaryTitles[i]) {
+        resolvePreviewTitleForEntry(entry.id, entry.link, temporaryTitles[i]);
+      }
+    });
+  }
+
+  let summaryMessage = 'Added ' + pluralize(addedEntries.length, 'video') + '.';
+  if (skippedDuplicates.length > 0) {
+    summaryMessage += ' Skipped ' + pluralize(skippedDuplicates.length, 'duplicate') + '.';
+  }
+  if (parsed.noLinkLines.length > 0) {
+    summaryMessage += ' Skipped ' + pluralize(parsed.noLinkLines.length, 'line') + ' with no link.';
+  }
+  if (leftOut > 0) {
+    summaryMessage += '\n\n' + pluralize(leftOut, 'link') + ' left out - only ' +
+      BULK_VIDEO_LIMIT + ' can be added at once. Paste the rest again to add them.';
+  }
+  if (skippedDuplicates.length > 0) {
+    summaryMessage += '\n\nAlready in your library:\n' + skippedDuplicates.join('\n');
+  }
+  if (parsed.noLinkLines.length > 0) {
+    summaryMessage += '\n\nNo link found:\n' + parsed.noLinkLines.join('\n');
+  }
+  alert(summaryMessage);
+  resetBulkAddPanel();
+}
+
 // --- Bulk Add type (whole batch) ---
 // Sets the batch Type select + highlights the matching pill.
+// The textarea's placeholder is the only explanation of what to paste,
+// so Videos (links) gets its own; the comics one is whatever index.html has.
+const BULK_TITLES_PLACEHOLDER = bulkAddTextarea.placeholder;
+const BULK_VIDEOS_PLACEHOLDER = 'Paste video links here - one per line (up to ' +
+  BULK_VIDEO_LIMIT + ' at a time). Put a title before a link to use it; ' +
+  'otherwise the page\'s own title is filled in when it loads.\n\n' +
+  'Example:\n' +
+  'https://www.youtube.com/watch?v=...\n' +
+  'My favourite video - https://example.com/video';
+
 function applyBulkAddEntryType(type) {
   bulkAddTypeInput.value = ENTRY_TYPES.includes(type) ? type : DEFAULT_ENTRY_TYPE;
   bulkTypePillButtons.forEach(function (pill) {
     pill.classList.toggle('active', pill.dataset.type === bulkAddTypeInput.value);
   });
+  bulkAddTextarea.placeholder = bulkAddTypeInput.value === 'Videos'
+    ? BULK_VIDEOS_PLACEHOLDER
+    : BULK_TITLES_PLACEHOLDER;
 }
 
 // Picking a type here is remembered as the last-used type (same
@@ -9058,6 +9375,12 @@ bulkAddSubmitButton.addEventListener('click', function () {
   const chosenStatus = bulkAddStatusInput.value;
   // One type for the whole batch (see #bulkAddTypeInput).
   const chosenType = ENTRY_TYPES.includes(bulkAddTypeInput.value) ? bulkAddTypeInput.value : DEFAULT_ENTRY_TYPE;
+
+  // Videos read links, not titles - see "Bulk Add: Videos" above.
+  if (chosenType === 'Videos') {
+    addBulkVideos(chosenStatus);
+    return;
+  }
 
   if (titles.length === 0) {
     alert('Paste at least one title before clicking "Add All".');
