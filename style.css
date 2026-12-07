@@ -126,6 +126,29 @@ h1 {
   color: navy;
 }
 
+/* Bulk Add "Add all as" Type row (laptop/tablet): a label plus a
+   dropdown styled like the Add Entry form's #typeInput. On phone
+   widths this row is hidden and the .bulk-type-pill-row pills show
+   instead (see the phone media query further down). */
+.bulk-add-type-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.bulk-add-type-row label {
+  font-size: 15px;
+  font-weight: bold;
+}
+
+#bulkAddTypeInput {
+  flex: 1;
+  padding: 8px;
+  font-size: 16px;
+  background: #fff;
+  color: navy;
+}
+
 #bulkAddSubmitButton,
 #bulkAddCancelButton,
 #quickNoteModalDeleteButton {
@@ -2844,6 +2867,18 @@ body.private-mode #manhwaList {
 
   .add-entry-sheet-overlay.showing-bulk-add ~ .bulk-add-panel .bulk-add-sheet-header h3 {
     margin: 0;
+  }
+
+  /* Batch Type on phone: the same three pills as the Add Entry sheet
+     (.type-pill-row / .type-pill above) replace the "Add all as"
+     dropdown row. order: 0 undoes the order: 2 the Add Entry sheet's
+     pill row uses, so these stay right under the header. */
+  .bulk-add-panel .bulk-add-type-row {
+    display: none;
+  }
+
+  .bulk-add-panel .type-pill-row {
+    order: 0;
   }
 
   /* Dark-theme fields matching the rest of the sheet. The textarea

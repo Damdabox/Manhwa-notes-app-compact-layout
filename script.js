@@ -59,10 +59,14 @@ const bulkAddButton = document.getElementById('bulkAddButton');
 const bulkAddPanel = document.getElementById('bulkAddPanel');
 const bulkAddTextarea = document.getElementById('bulkAddTextarea');
 const bulkAddStatusInput = document.getElementById('bulkAddStatusInput');
+const bulkAddTypeInput = document.getElementById('bulkAddTypeInput');
+const bulkTypePillButtons = document.querySelectorAll('.bulk-type-pill-row .type-pill');
 const bulkAddSubmitButton = document.getElementById('bulkAddSubmitButton');
 const bulkAddCancelButton = document.getElementById('bulkAddCancelButton');
 const quickNotesButton = document.getElementById('quickNotesButton');
-const typePillButtons = document.querySelectorAll('.type-pill');
+// Only the Add Entry form's pills - Bulk Add has its own set (see
+// bulkTypePillButtons below), which must not drive #typeInput.
+const typePillButtons = document.querySelectorAll('.form .type-pill');
 const addEntrySheetOverlay = document.getElementById('addEntrySheetOverlay');
 const openAddEntrySheetButton = document.getElementById('openAddEntrySheetButton');
 const addEntrySheetCloseButton = document.getElementById('addEntrySheetCloseButton');
@@ -8810,6 +8814,7 @@ function clearLastEntryType() {
     // Storage unavailable: nothing to remove.
   }
   applyAddFormEntryType(DEFAULT_ENTRY_TYPE);
+  applyBulkAddEntryType(DEFAULT_ENTRY_TYPE);
 }
 
 applyAddFormEntryType(loadLastEntryType());
@@ -8984,11 +8989,42 @@ function parseBulkTitles(rawText) {
   return titles;
 }
 
-// Show the panel, empty and ready, when "Bulk Add" is clicked.
-bulkAddButton.addEventListener('click', function () {
+// --- Bulk Add type (whole batch) ---
+// Sets the batch Type select + highlights the matching pill.
+function applyBulkAddEntryType(type) {
+  bulkAddTypeInput.value = ENTRY_TYPES.includes(type) ? type : DEFAULT_ENTRY_TYPE;
+  bulkTypePillButtons.forEach(function (pill) {
+    pill.classList.toggle('active', pill.dataset.type === bulkAddTypeInput.value);
+  });
+}
+
+// Picking a type here is remembered as the last-used type (same
+// "lastEntryType" value Add Entry uses - see saveLastEntryType()).
+bulkAddTypeInput.addEventListener('change', function () {
+  applyBulkAddEntryType(bulkAddTypeInput.value);
+  saveLastEntryType(bulkAddTypeInput.value);
+});
+
+// Phone pills: set the real select and fire "change", exactly like the
+// Add Entry form's pills do for #typeInput.
+bulkTypePillButtons.forEach(function (pill) {
+  pill.addEventListener('click', function () {
+    bulkAddTypeInput.value = pill.dataset.type;
+    bulkAddTypeInput.dispatchEvent(new Event('change'));
+  });
+});
+
+// Every time the panel opens, start on the remembered type.
+function openBulkAddPanel() {
+  applyBulkAddEntryType(loadLastEntryType());
   bulkAddPanel.style.display = 'flex';
   bulkAddTextarea.focus();
-});
+}
+
+applyBulkAddEntryType(loadLastEntryType());
+
+// Show the panel, empty and ready, when "Bulk Add" is clicked.
+bulkAddButton.addEventListener('click', openBulkAddPanel);
 
 // Hides the panel and throws away whatever was pasted, without adding
 // anything. Shared by "Cancel", the sheet's own "X" (see
@@ -9020,6 +9056,8 @@ bulkAddSheetCloseButton.addEventListener('click', resetBulkAddPanel);
 bulkAddSubmitButton.addEventListener('click', function () {
   const titles = parseBulkTitles(bulkAddTextarea.value);
   const chosenStatus = bulkAddStatusInput.value;
+  // One type for the whole batch (see #bulkAddTypeInput).
+  const chosenType = ENTRY_TYPES.includes(bulkAddTypeInput.value) ? bulkAddTypeInput.value : DEFAULT_ENTRY_TYPE;
 
   if (titles.length === 0) {
     alert('Paste at least one title before clicking "Add All".');
@@ -9053,13 +9091,14 @@ bulkAddSubmitButton.addEventListener('click', function () {
     // chapter/link left blank (nothing was typed for those here) and
     // an empty tags array. hasImage starts false the same as any new
     // comic - a cover photo can be added later from its detail page.
-    // There's no Type dropdown in the Bulk Add panel, so every comic
-    // added this way starts as type 'Manhwa' (its type can always be
-    // changed afterward via Edit, same as any other entry).
+    // Type comes from the batch Type selector (chosenType above), and
+    // author is '' - exactly what Add Entry gives an entry with no
+    // author typed (and always for Videos).
     const newEntry = {
       id: generateComicId(),
       title: title,
-      type: 'Manhwa',
+      type: chosenType,
+      author: '',
       chapter: '',
       volume: '',
       page: '',
@@ -9092,14 +9131,17 @@ bulkAddSubmitButton.addEventListener('click', function () {
   });
 
   if (addedTitles.length > 0) {
+    // Remembered as the last-used type, same as after an Add Entry.
+    saveLastEntryType(chosenType);
     // Save and redraw once, after the whole batch is processed -
     // there's no need to save/redraw after every single title.
     saveToStorage();
     addedEntries.forEach(syncEntryToSupabase);
     renderList();
-    // Any Videos with links (Bulk Add currently makes Manhwa with no
-    // link, so this is normally empty): entries are already saved above;
-    // thumbnails follow in the background through the polite queue.
+    // Any Videos with links (Bulk Add only reads titles, so links are
+    // blank and this is normally a no-op - a link added later via Edit
+    // gets its thumbnail the normal way): entries are already saved
+    // above; thumbnails follow in the background through the polite queue.
     addedEntries.forEach(function (entry) {
       if (entry.type === 'Videos' && entry.link) {
         scheduleThumbnailResolve(entry);
@@ -9112,8 +9154,9 @@ bulkAddSubmitButton.addEventListener('click', function () {
   // skipped. "\n" inside a string typed by us (not user input) is a
   // real line break - alert() displays it as a new line, same as
   // pressing Enter would.
-  let summaryMessage = 'Added ' + addedTitles.length +
-    (addedTitles.length === 1 ? ' comic.' : ' comics.');
+  const itemWord = chosenType === 'Videos' ? 'video' : 'comic';
+  let summaryMessage = 'Added ' + addedTitles.length + ' ' + itemWord +
+    (addedTitles.length === 1 ? '.' : 's.');
 
   if (skippedTitles.length > 0) {
     summaryMessage += '\n\nSkipped (already in your library):\n' +
@@ -9516,8 +9559,7 @@ document.addEventListener('keydown', function (event) {
 // INSIDE it changes.
 sheetBulkAddLink.addEventListener('click', function () {
   addEntrySheetOverlay.classList.add('showing-bulk-add');
-  bulkAddPanel.style.display = 'flex';
-  bulkAddTextarea.focus();
+  openBulkAddPanel();
 });
 
 // "Quick note" link: closes the Add Entry sheet first, then opens the

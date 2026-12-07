@@ -300,6 +300,27 @@
       <button id="bulkAddSheetCloseButton" type="button" class="modal-close-button" aria-label="Close">&times;</button>
     </div>
 
+    <!-- Type for the WHOLE batch: every title pasted below becomes this
+         type. Same two-part control as the Add Entry form's Type: a
+         real <select> on laptop/tablet, and three pills on phone widths
+         (the select is hidden there - see style.css). The pills only
+         set this select's value, so #bulkAddTypeInput is the one place
+         script.js reads the batch type from. Starts on the remembered
+         "lastEntryType" - see the "Bulk Add" section in script.js. -->
+    <div class="bulk-add-type-row">
+      <label for="bulkAddTypeInput">Add all as</label>
+      <select id="bulkAddTypeInput" aria-label="Type for all pasted titles" title="Type given to every pasted title">
+        <option value="Manhwa">Manhwa</option>
+        <option value="Other Comics">Other Comics</option>
+        <option value="Videos">Videos</option>
+      </select>
+    </div>
+    <div class="type-pill-row bulk-type-pill-row">
+      <button type="button" class="type-pill" data-type="Manhwa">Manhwa</button>
+      <button type="button" class="type-pill" data-type="Other Comics">Other Comics</button>
+      <button type="button" class="type-pill" data-type="Videos">Videos</button>
+    </div>
+
     <textarea id="bulkAddTextarea" class="bulk-add-textarea" rows="8" placeholder="Paste titles here - one blank line between each comic. If a title wraps onto a second line with no blank line after it, both lines get joined into one title.
 
 Example:
