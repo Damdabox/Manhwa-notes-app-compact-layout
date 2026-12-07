@@ -3819,7 +3819,8 @@ function forgetCachedImageUrl(comicId) {
 // Videos only. A Video entry with a link gets an automatic thumbnail
 // (entry.thumbnailUrl), shown only when the user hasn't picked their own
 // cover (hasImage). YouTube links are worked out locally with no network
-// call; anything else asks the "link-preview" Edge Function. All three
+// call; anything else asks the "link-preview" Edge Function, always
+// through the polite queue (spacing, limits, backoff). All three
 // fields below are optional, so older entries stay valid:
 //   thumbnailUrl      - the thumbnail image (https)
 //   thumbnailForLink  - the link that thumbnailUrl belongs to
@@ -3914,16 +3915,18 @@ async function isLoggedInForThumbnails() {
   }
 }
 
-// Asks the link-preview Edge Function. Never throws. Returns
-//   { thumbnailUrl: string|null, definitive: boolean }
-// thumbnailUrl is only set if isSafeThumbnailUrl() passes. definitive is
-// true when the answer is final for this link (a thumbnail, or "this
-// page has none"), and false when it should be retried later (offline,
-// not logged in, timeout, the site didn't answer, etc).
+// Asks the link-preview Edge Function. Never throws. Only ever called by
+// the polite queue below (runThumbnailQueueItem), never directly. Returns
+//   { thumbnailUrl: string|null, failure: string|null, reason: string|null }
+// thumbnailUrl is only set if isSafeThumbnailUrl() passes. failure is:
+//   null          - success (thumbnailUrl set)
+//   'permanent'   - this page won't have one (blocked_url, not_html, no_image)
+//   'transient'   - timeout, fetch_failed, network or function error
+//   'rate_limited'- the function said "slow down" (429)
+//   'skip'        - offline / not logged in: not this link's fault
 async function fetchThumbnailViaFunction(link) {
-  const retryLater = { thumbnailUrl: null, definitive: false };
   if (!navigator.onLine || !(await isLoggedInForThumbnails())) {
-    return retryLater;
+    return { thumbnailUrl: null, failure: 'skip', reason: null };
   }
 
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -3948,34 +3951,468 @@ async function fetchThumbnailViaFunction(link) {
     ]);
 
     if (outcome.timedOut) {
-      console.warn('link-preview timed out');
-      return retryLater;
+      return { thumbnailUrl: null, failure: 'transient', reason: 'timeout' };
     }
 
     const { data, error } = outcome;
     if (error) {
-      // 400 = the function refused this link (blocked_url). That won't
-      // change until the link does, so it counts as "no thumbnail".
       const status = error.context && error.context.status;
-      console.warn('link-preview failed:', status || error.message);
-      return status === 400 ? { thumbnailUrl: null, definitive: true } : retryLater;
+      // 400 = the function refused this link (blocked_url). That won't
+      // change until the link does.
+      if (status === 400) {
+        return { thumbnailUrl: null, failure: 'permanent', reason: 'blocked_url' };
+      }
+      if (status === 429) {
+        return { thumbnailUrl: null, failure: 'rate_limited', reason: 'rate_limited' };
+      }
+      if (status === 401) {
+        // Session expired mid-way: not the link's fault.
+        return { thumbnailUrl: null, failure: 'skip', reason: null };
+      }
+      return { thumbnailUrl: null, failure: 'transient', reason: status ? 'function_error' : 'network' };
     }
 
     if (data && isSafeThumbnailUrl(data.thumbnailUrl)) {
-      return { thumbnailUrl: data.thumbnailUrl, definitive: true };
+      return { thumbnailUrl: data.thumbnailUrl, failure: null, reason: null };
     }
     const reason = data && data.reason;
-    return {
-      thumbnailUrl: null,
-      definitive: reason === 'no_image' || reason === 'not_html' ||
-        reason === 'blocked_url' || (!!data && !reason)
-    };
+    if (reason === 'no_image' || reason === 'not_html' || reason === 'blocked_url') {
+      return { thumbnailUrl: null, failure: 'permanent', reason: reason };
+    }
+    if (data && !reason) {
+      // Answered fine, but the thumbnail wasn't a usable https image.
+      return { thumbnailUrl: null, failure: 'permanent', reason: 'no_image' };
+    }
+    return { thumbnailUrl: null, failure: 'transient', reason: reason || 'function_error' };
   } catch (err) {
-    console.warn('link-preview failed:', err);
-    return retryLater;
+    const timedOut = err && err.name === 'AbortError';
+    return { thumbnailUrl: null, failure: 'transient', reason: timedOut ? 'timeout' : 'network' };
   } finally {
     clearTimeout(timer);
   }
+}
+
+// --- Polite thumbnail lookups (queue, spacing, limits, backoff) ---
+// Every link-preview call goes through one queue so the app never
+// hammers other websites or our Edge Function:
+//   - 1 request at a time, at least 1.5s apart
+//   - the same website host at most once every 5s (other hosts can go
+//     in between while one waits)
+//   - one lookup per normalized URL: entries sharing a link share it,
+//     and a URL already queued isn't queued twice
+//   - at most 30 per minute (this session) and 200 per day (this device)
+//   - nothing while offline or while the tab is hidden; resumes after
+//   - a 429 or several errors in a row pauses the whole queue 5 minutes
+// Failures are remembered per URL (attempt count + when to try again)
+// in one localStorage key per signed-in user; see the STORAGE section.
+// A lookup that's waiting just leaves the normal placeholder showing.
+const THUMBNAIL_QUEUE_GAP_MS = 1500;
+const THUMBNAIL_HOST_GAP_MS = 5000;
+const THUMBNAIL_PER_MINUTE_LIMIT = 30;
+const THUMBNAIL_PER_DAY_LIMIT = 200;
+const THUMBNAIL_QUEUE_PAUSE_MS = 5 * 60 * 1000;
+const THUMBNAIL_ERRORS_BEFORE_PAUSE = 3;
+const THUMBNAIL_HOUR_MS = 60 * 60 * 1000;
+const THUMBNAIL_DAY_MS = 24 * THUMBNAIL_HOUR_MS;
+// blocked_url / not_html / no_image: won't fix themselves.
+const THUMBNAIL_PERMANENT_RETRY_MS = 7 * THUMBNAIL_DAY_MS;
+// Wait after the 1st, 2nd and 3rd temporary failure; the 4th stops.
+const THUMBNAIL_TRANSIENT_BACKOFF_MS = [THUMBNAIL_HOUR_MS, THUMBNAIL_DAY_MS, 7 * THUMBNAIL_DAY_MS];
+const THUMBNAIL_MAX_ATTEMPTS = 4;
+const THUMBNAIL_MAX_RECORDS = 500;
+const THUMBNAIL_LOOKUPS_STORAGE_PREFIX = 'thumbnailLookups:';
+const THUMBNAIL_RETRY_LATER = Object.freeze({ thumbnailUrl: null, definitive: false });
+
+// Same page, different spelling -> same key: no #fragment, lowercase
+// host, no trailing slash. '' if it isn't a usable http(s) URL.
+function normalizeThumbnailLookupUrl(link) {
+  try {
+    const parsed = new URL(link);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return '';
+    }
+    parsed.hash = '';
+    parsed.hostname = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (parsed.pathname.length > 1 && parsed.pathname.endsWith('/')) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+    }
+    return parsed.toString();
+  } catch (err) {
+    return '';
+  }
+}
+
+// "www.example.com" and "example.com" count as one site for spacing.
+function getThumbnailLookupHost(urlKey) {
+  try {
+    return new URL(urlKey).hostname.replace(/^www\./, '');
+  } catch (err) {
+    return '';
+  }
+}
+
+// --- STORAGE: failure/attempt records ---
+// One localStorage key per signed-in user ("thumbnailLookups:<user id>"):
+//   { urls: { <normalized url>: { a: attempts, t: last attempt time,
+//             n: next allowed time, r: reason, s: true if stopped } },
+//     day: 'Sun Dec 06 2026', dayCount: requests made that day }
+// Successes aren't kept here (the entry itself saves the thumbnail).
+// Every read/write is wrapped in try/catch: no storage = no memory,
+// never an error. Removed on logout, account switch and account
+// deletion (removeThumbnailLookupStorage()).
+function getThumbnailLookupStorageKey() {
+  return appSessionUserId ? THUMBNAIL_LOOKUPS_STORAGE_PREFIX + appSessionUserId : '';
+}
+
+function loadThumbnailLookupState() {
+  const state = { urls: {}, day: '', dayCount: 0 };
+  const key = getThumbnailLookupStorageKey();
+  if (!key) {
+    return state;
+  }
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) || 'null');
+    if (parsed && typeof parsed === 'object') {
+      if (parsed.urls && typeof parsed.urls === 'object' && !Array.isArray(parsed.urls)) {
+        state.urls = parsed.urls;
+      }
+      if (typeof parsed.day === 'string') {
+        state.day = parsed.day;
+      }
+      state.dayCount = Number(parsed.dayCount) || 0;
+    }
+  } catch (err) {
+    // Unreadable/corrupt: start fresh.
+  }
+  return state;
+}
+
+function saveThumbnailLookupState(state) {
+  const key = getThumbnailLookupStorageKey();
+  if (!key) {
+    return;
+  }
+  // Keep it small: only the most recent records.
+  const urlKeys = Object.keys(state.urls);
+  if (urlKeys.length > THUMBNAIL_MAX_RECORDS) {
+    urlKeys.sort(function (x, y) {
+      return (state.urls[x].t || 0) - (state.urls[y].t || 0);
+    });
+    urlKeys.slice(0, urlKeys.length - THUMBNAIL_MAX_RECORDS).forEach(function (k) {
+      delete state.urls[k];
+    });
+  }
+  try {
+    localStorage.setItem(key, JSON.stringify(state));
+  } catch (err) {
+    // Storage full/unavailable: just not remembered.
+  }
+}
+
+// Removes every user's thumbnail lookup records from this storage.
+function removeThumbnailLookupStorage(storage) {
+  try {
+    const target = storage || window.localStorage;
+    const keys = [];
+    for (let i = 0; i < target.length; i++) {
+      const key = target.key(i);
+      if (key && key.indexOf(THUMBNAIL_LOOKUPS_STORAGE_PREFIX) === 0) {
+        keys.push(key);
+      }
+    }
+    keys.forEach(function (key) {
+      target.removeItem(key);
+    });
+  } catch (err) {
+    // Storage unavailable: nothing to remove.
+  }
+}
+
+// The record for a URL if it's still "on hold" (waiting out its backoff,
+// or stopped for good), otherwise null.
+function getThumbnailLookupHold(urlKey) {
+  const record = loadThumbnailLookupState().urls[urlKey];
+  if (!record || typeof record !== 'object') {
+    return null;
+  }
+  if (record.s || Date.now() < (Number(record.n) || 0)) {
+    return record;
+  }
+  return null;
+}
+
+function isPermanentThumbnailReason(reason) {
+  return reason === 'blocked_url' || reason === 'not_html' || reason === 'no_image';
+}
+
+function recordThumbnailLookupFailure(urlKey, reason, permanent) {
+  const state = loadThumbnailLookupState();
+  const previous = state.urls[urlKey];
+  const attempts = ((previous && Number(previous.a)) || 0) + 1;
+  const now = Date.now();
+  const record = { a: attempts, t: now, r: reason };
+  if (permanent) {
+    record.n = now + THUMBNAIL_PERMANENT_RETRY_MS;
+  } else if (attempts >= THUMBNAIL_MAX_ATTEMPTS) {
+    record.n = now;
+    record.s = true;
+  } else {
+    record.n = now + THUMBNAIL_TRANSIENT_BACKOFF_MS[attempts - 1];
+  }
+  state.urls[urlKey] = record;
+  saveThumbnailLookupState(state);
+}
+
+function forgetThumbnailLookupFailure(urlKey) {
+  const state = loadThumbnailLookupState();
+  if (state.urls[urlKey]) {
+    delete state.urls[urlKey];
+    saveThumbnailLookupState(state);
+  }
+}
+
+function getThumbnailDayStamp() {
+  return new Date().toDateString();
+}
+
+function isThumbnailDailyLimitReached() {
+  const state = loadThumbnailLookupState();
+  return state.day === getThumbnailDayStamp() && state.dayCount >= THUMBNAIL_PER_DAY_LIMIT;
+}
+
+function countThumbnailRequestToday() {
+  const state = loadThumbnailLookupState();
+  const today = getThumbnailDayStamp();
+  if (state.day !== today) {
+    state.day = today;
+    state.dayCount = 0;
+  }
+  state.dayCount++;
+  saveThumbnailLookupState(state);
+}
+
+// --- The queue itself (in memory, this page session) ---
+const thumbnailQueue = [];                  // waiting items, oldest first
+const thumbnailQueueByKey = new Map();      // url key -> item (waiting or running)
+const thumbnailResultsByUrl = new Map();    // url key -> thumbnail found this session
+const thumbnailHostLastRequestAt = new Map();
+const thumbnailRecentRequestTimes = [];     // for the per-minute limit
+let thumbnailLastRequestAt = 0;
+let thumbnailQueueBusy = false;
+let thumbnailQueueTimer = null;
+let thumbnailQueuePausedUntil = 0;
+let thumbnailConsecutiveErrors = 0;
+let thumbnailQueueGeneration = 0;
+
+// Returns a promise for { thumbnailUrl, definitive } - the same promise
+// for every caller asking about the same URL. Resolves with "retry
+// later" straight away if the URL is on hold or today's limit is used up.
+function queueThumbnailLookup(link) {
+  const urlKey = normalizeThumbnailLookupUrl(link);
+  const host = getThumbnailLookupHost(urlKey);
+  if (!urlKey || !host) {
+    return Promise.resolve(THUMBNAIL_RETRY_LATER);
+  }
+  if (thumbnailResultsByUrl.has(urlKey)) {
+    return Promise.resolve({ thumbnailUrl: thumbnailResultsByUrl.get(urlKey), definitive: true });
+  }
+  const existing = thumbnailQueueByKey.get(urlKey);
+  if (existing) {
+    return existing.promise;
+  }
+  const hold = getThumbnailLookupHold(urlKey);
+  if (hold) {
+    // Another entry already learned this page has no thumbnail: same answer.
+    return Promise.resolve(isPermanentThumbnailReason(hold.r)
+      ? { thumbnailUrl: null, definitive: true }
+      : THUMBNAIL_RETRY_LATER);
+  }
+  if (isThumbnailDailyLimitReached()) {
+    return Promise.resolve(THUMBNAIL_RETRY_LATER);
+  }
+
+  let resolveItem;
+  const promise = new Promise(function (resolve) {
+    resolveItem = resolve;
+  });
+  const item = { urlKey: urlKey, link: link, host: host, resolve: resolveItem, promise: promise };
+  thumbnailQueue.push(item);
+  thumbnailQueueByKey.set(urlKey, item);
+  pumpThumbnailQueue();
+  return promise;
+}
+
+// Gives up on everything still waiting (placeholders stay; a later
+// session or the next day's backfill picks them up again).
+function dropWaitingThumbnailLookups() {
+  const waiting = thumbnailQueue.splice(0, thumbnailQueue.length);
+  waiting.forEach(function (item) {
+    thumbnailQueueByKey.delete(item.urlKey);
+    item.resolve(THUMBNAIL_RETRY_LATER);
+  });
+}
+
+// Starts the next request if one is allowed now; otherwise sets a timer
+// for when it will be. Safe to call any time, as often as you like.
+function pumpThumbnailQueue() {
+  if (thumbnailQueueBusy || thumbnailQueue.length === 0) {
+    return;
+  }
+  clearTimeout(thumbnailQueueTimer);
+  thumbnailQueueTimer = null;
+  // Offline / hidden: the 'online' and 'visibilitychange' listeners resume.
+  if (!navigator.onLine || document.hidden || accountDeletionInProgress) {
+    return;
+  }
+  if (isThumbnailDailyLimitReached()) {
+    dropWaitingThumbnailLookups();
+    return;
+  }
+
+  const now = Date.now();
+  while (thumbnailRecentRequestTimes.length > 0 && thumbnailRecentRequestTimes[0] <= now - 60000) {
+    thumbnailRecentRequestTimes.shift();
+  }
+  let readyAt = Math.max(thumbnailLastRequestAt + THUMBNAIL_QUEUE_GAP_MS, thumbnailQueuePausedUntil);
+  if (thumbnailRecentRequestTimes.length >= THUMBNAIL_PER_MINUTE_LIMIT) {
+    readyAt = Math.max(readyAt, thumbnailRecentRequestTimes[0] + 60000);
+  }
+
+  let pickIndex = -1;
+  if (readyAt <= now) {
+    let earliestHostReady = Infinity;
+    for (let i = 0; i < thumbnailQueue.length; i++) {
+      const hostReady = (thumbnailHostLastRequestAt.get(thumbnailQueue[i].host) || 0) + THUMBNAIL_HOST_GAP_MS;
+      if (hostReady <= now) {
+        pickIndex = i;
+        break;
+      }
+      earliestHostReady = Math.min(earliestHostReady, hostReady);
+    }
+    if (pickIndex === -1) {
+      readyAt = earliestHostReady;
+    }
+  }
+  if (pickIndex === -1) {
+    thumbnailQueueTimer = setTimeout(pumpThumbnailQueue, Math.max(50, readyAt - now + 20));
+    return;
+  }
+
+  const item = thumbnailQueue.splice(pickIndex, 1)[0];
+  runThumbnailQueueItem(item);
+}
+
+async function runThumbnailQueueItem(item) {
+  const generation = thumbnailQueueGeneration;
+  const startedAt = Date.now();
+  thumbnailQueueBusy = true;
+  thumbnailLastRequestAt = startedAt;
+  thumbnailHostLastRequestAt.set(item.host, startedAt);
+  thumbnailRecentRequestTimes.push(startedAt);
+  countThumbnailRequestToday();
+
+  let requeued = false;
+  try {
+    const outcome = await fetchThumbnailViaFunction(item.link);
+    // Logged out / switched account meanwhile: resetThumbnailQueue()
+    // already answered this item; don't write into the new user's records.
+    if (generation !== thumbnailQueueGeneration) {
+      return;
+    }
+    if (outcome.thumbnailUrl) {
+      thumbnailConsecutiveErrors = 0;
+      forgetThumbnailLookupFailure(item.urlKey);
+      thumbnailResultsByUrl.set(item.urlKey, outcome.thumbnailUrl);
+      item.resolve({ thumbnailUrl: outcome.thumbnailUrl, definitive: true });
+    } else if (outcome.failure === 'permanent') {
+      thumbnailConsecutiveErrors = 0;
+      recordThumbnailLookupFailure(item.urlKey, outcome.reason, true);
+      item.resolve({ thumbnailUrl: null, definitive: true });
+    } else if (outcome.failure === 'rate_limited') {
+      // Not this link's fault: put it back first in line and pause everything.
+      thumbnailConsecutiveErrors = 0;
+      thumbnailQueuePausedUntil = Date.now() + THUMBNAIL_QUEUE_PAUSE_MS;
+      thumbnailQueue.unshift(item);
+      requeued = true;
+      console.warn('link-preview: rate limited, pausing thumbnail lookups for 5 minutes');
+    } else if (outcome.failure === 'transient') {
+      recordThumbnailLookupFailure(item.urlKey, outcome.reason, false);
+      thumbnailConsecutiveErrors++;
+      if (thumbnailConsecutiveErrors >= THUMBNAIL_ERRORS_BEFORE_PAUSE) {
+        thumbnailConsecutiveErrors = 0;
+        thumbnailQueuePausedUntil = Date.now() + THUMBNAIL_QUEUE_PAUSE_MS;
+        console.warn('link-preview: several errors in a row, pausing thumbnail lookups for 5 minutes');
+      }
+      item.resolve(THUMBNAIL_RETRY_LATER);
+    } else {
+      // 'skip' (offline / logged out): try again another time, no record.
+      item.resolve(THUMBNAIL_RETRY_LATER);
+    }
+  } catch (err) {
+    if (generation === thumbnailQueueGeneration) {
+      item.resolve(THUMBNAIL_RETRY_LATER);
+    }
+  } finally {
+    if (generation === thumbnailQueueGeneration) {
+      if (!requeued) {
+        thumbnailQueueByKey.delete(item.urlKey);
+      }
+      thumbnailQueueBusy = false;
+      pumpThumbnailQueue();
+    }
+  }
+}
+
+// Logout / account switch / account deletion: forget the queue and this
+// session's results. Site spacing, the per-minute count and any pause
+// are kept - those protect the websites and the function, not a user.
+function resetThumbnailQueue() {
+  thumbnailQueueGeneration++;
+  clearTimeout(thumbnailQueueTimer);
+  thumbnailQueueTimer = null;
+  dropWaitingThumbnailLookups();
+  thumbnailQueueByKey.forEach(function (item) {
+    item.resolve(THUMBNAIL_RETRY_LATER);
+  });
+  thumbnailQueueByKey.clear();
+  thumbnailResultsByUrl.clear();
+  thumbnailQueueBusy = false;
+  thumbnailConsecutiveErrors = 0;
+}
+
+window.addEventListener('online', pumpThumbnailQueue);
+document.addEventListener('visibilitychange', function () {
+  if (!document.hidden) {
+    pumpThumbnailQueue();
+  }
+});
+
+// No network: a thumbnail this entry's link already has somewhere -
+// a YouTube link, or another entry with the same (normalized) link that
+// already saved a thumbnail or a "no thumbnail" answer. null if none.
+function findThumbnailWithoutLookup(link, entryId) {
+  const youTubeThumbnail = getYouTubeThumbnail(link);
+  if (youTubeThumbnail) {
+    return { thumbnailUrl: youTubeThumbnail, definitive: true };
+  }
+  const urlKey = normalizeThumbnailLookupUrl(link);
+  if (!urlKey) {
+    return null;
+  }
+  for (let i = 0; i < manhwaEntries.length; i++) {
+    const other = manhwaEntries[i];
+    if (!other || other.id === entryId || other.type !== 'Videos') {
+      continue;
+    }
+    if (other.thumbnailForLink && isSafeThumbnailUrl(other.thumbnailUrl) &&
+        normalizeThumbnailLookupUrl(other.thumbnailForLink) === urlKey) {
+      return { thumbnailUrl: other.thumbnailUrl, definitive: true };
+    }
+    if (other.thumbnailTriedFor && normalizeThumbnailLookupUrl(other.thumbnailTriedFor) === urlKey) {
+      return { thumbnailUrl: null, definitive: true };
+    }
+  }
+  return null;
 }
 
 // Removes every thumbnail field. Returns true if anything was removed.
@@ -4026,10 +4463,10 @@ async function resolveThumbnailForEntry(entry) {
   }
 
   const lookup = (async function () {
-    const youTubeThumbnail = getYouTubeThumbnail(link);
-    const result = youTubeThumbnail
-      ? { thumbnailUrl: youTubeThumbnail, definitive: true }
-      : await fetchThumbnailViaFunction(link);
+    // YouTube / another entry's saved answer first (no network), then
+    // the polite queue (may wait a while, or answer "retry later").
+    const result = findThumbnailWithoutLookup(link, entryId) ||
+      await queueThumbnailLookup(link);
 
     // Race guard: the entry may have been deleted, reloaded, or had its
     // link changed while we were waiting.
@@ -4062,22 +4499,6 @@ async function resolveThumbnailForEntry(entry) {
   return lookup;
 }
 
-// Runs resolveThumbnailForEntry() for several entries, at most
-// "limit" at a time. Fire-and-forget.
-function resolveThumbnailsWithLimit(entries, limit) {
-  const queue = entries.slice();
-  function next() {
-    const entry = queue.shift();
-    if (!entry) {
-      return Promise.resolve();
-    }
-    return resolveThumbnailForEntry(entry).then(next, next);
-  }
-  for (let i = 0; i < Math.min(limit, queue.length); i++) {
-    next();
-  }
-}
-
 // After a Video's link (or type) was saved: look it up in the background.
 function scheduleThumbnailResolve(entry) {
   setTimeout(function () {
@@ -4086,14 +4507,13 @@ function scheduleThumbnailResolve(entry) {
 }
 
 // --- Thumbnail backfill (existing entries) ---
-// Once per page session, after entries load. YouTube links are
-// unlimited (no network); function calls are capped at 10 per run, one
-// at a time ~300ms apart. Skipped entirely if offline, logged out, or
-// there are queued writes that haven't synced yet.
-const THUMBNAIL_BACKFILL_FUNCTION_LIMIT = 10;
-const THUMBNAIL_BACKFILL_DELAY_MS = 300;
+// Once per page session, after entries load: every Video whose link has
+// no saved thumbnail (or "no thumbnail" answer) is handed to
+// resolveThumbnailForEntry(). YouTube links need no network; the rest
+// go through the polite queue, which does the spacing, the limits and
+// skips links still waiting out a failure backoff. Skipped entirely if
+// offline, logged out, or there are queued writes that haven't synced yet.
 let thumbnailBackfillStarted = false;
-const thumbnailBackfillAttempted = new Set();
 
 async function backfillVideoThumbnails() {
   if (thumbnailBackfillStarted || !navigator.onLine || accountDeletionInProgress) {
@@ -4110,41 +4530,16 @@ async function backfillVideoThumbnails() {
     }
     thumbnailBackfillStarted = true;
 
-    const candidates = manhwaEntries.filter(function (entry) {
+    manhwaEntries.filter(function (entry) {
       if (entry.type !== 'Videos') {
         return false;
       }
       const link = getValidVideoLink(entry.link);
       return !!link && entry.thumbnailForLink !== link && entry.thumbnailTriedFor !== link;
+    }).forEach(function (entry) {
+      // Not awaited: the queue paces these in the background.
+      resolveThumbnailForEntry(entry);
     });
-
-    let functionCalls = 0;
-    for (const candidate of candidates) {
-      if (accountDeletionInProgress) {
-        break;
-      }
-      // Re-read: a foreground refresh may have swapped the object.
-      const entry = findEntryById(candidate.id);
-      const link = entry && entry.type === 'Videos' ? getValidVideoLink(entry.link) : '';
-      const attemptKey = candidate.id + '|' + link;
-      if (!link || thumbnailBackfillAttempted.has(attemptKey) ||
-          entry.thumbnailForLink === link || entry.thumbnailTriedFor === link) {
-        continue;
-      }
-      if (!getYouTubeThumbnail(link)) {
-        if (functionCalls >= THUMBNAIL_BACKFILL_FUNCTION_LIMIT || !navigator.onLine) {
-          continue;
-        }
-        if (functionCalls > 0) {
-          await new Promise(function (resolve) {
-            setTimeout(resolve, THUMBNAIL_BACKFILL_DELAY_MS);
-          });
-        }
-        functionCalls++;
-      }
-      thumbnailBackfillAttempted.add(attemptKey);
-      await resolveThumbnailForEntry(entry);
-    }
   } catch (err) {
     console.warn('Thumbnail backfill failed:', err);
   }
@@ -8703,15 +9098,13 @@ bulkAddSubmitButton.addEventListener('click', function () {
     addedEntries.forEach(syncEntryToSupabase);
     renderList();
     // Any Videos with links (Bulk Add currently makes Manhwa with no
-    // link, so this is normally empty): thumbnails, 2 at a time.
-    const addedVideos = addedEntries.filter(function (entry) {
-      return entry.type === 'Videos' && entry.link;
+    // link, so this is normally empty): entries are already saved above;
+    // thumbnails follow in the background through the polite queue.
+    addedEntries.forEach(function (entry) {
+      if (entry.type === 'Videos' && entry.link) {
+        scheduleThumbnailResolve(entry);
+      }
     });
-    if (addedVideos.length > 0) {
-      setTimeout(function () {
-        resolveThumbnailsWithLimit(addedVideos, 2);
-      }, 0);
-    }
   }
 
   // Build the one summary popup: always says how many were added, and
@@ -10276,6 +10669,9 @@ async function showAuthOrApp(session) {
     // entry type (logout already clears it in the branch below).
     if (appSessionUserId !== null) {
       clearLastEntryType();
+      // ...and its thumbnail lookup queue and failure records.
+      resetThumbnailQueue();
+      removeThumbnailLookupStorage();
     }
     appSessionUserId = session.user.id;
     // A different account than the one these lists belong to - drop
@@ -10328,6 +10724,9 @@ async function showAuthOrApp(session) {
     appSessionUserId = null;
     // Per-account device setting: never carry it into the next login.
     clearLastEntryType();
+    // Thumbnail lookup queue + failure records: same.
+    resetThumbnailQueue();
+    removeThumbnailLookupStorage();
     clearUserLists();
     setCoverSyncUser(null);
     libraryLoadState = 'idle';
@@ -12307,7 +12706,7 @@ const deleteAccountUi = (function () {
     characterImageDownloadFailures.clear();
     characterImageDownloadsInFlight.clear();
     thumbnailLookupsInFlight.clear();
-    thumbnailBackfillAttempted.clear();
+    resetThumbnailQueue();
     failedThumbnailUrls.clear();
     imageTasksInFlight.clear();
     // entrySyncStates is cleared after drainInFlightWork(), which reads it.
@@ -12363,7 +12762,8 @@ const deleteAccountUi = (function () {
   }
 
   // Only this app's own keys: the legacy entries copy, Card Size, Cover
-  // dimming, last-used entry type, and Supabase's auth keys (the
+  // dimming, last-used entry type, thumbnail lookup records
+  // ("thumbnailLookups:<user id>"), and Supabase's auth keys (the
   // session plus its "-code-verifier" / "-user" companions).
   function removeAppStorageKeys() {
     const authKey = getAuthStorageKey();
@@ -12373,6 +12773,7 @@ const deleteAccountUi = (function () {
         appKeys.forEach(function (key) {
           storage.removeItem(key);
         });
+        removeThumbnailLookupStorage(storage);
         const authKeys = [];
         for (let i = 0; i < storage.length; i++) {
           const key = storage.key(i);
