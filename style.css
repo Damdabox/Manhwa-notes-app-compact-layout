@@ -4122,6 +4122,97 @@ body.private-mode #manhwaList {
   background: #5a7ff0;
 }
 
+/* --- Forgot password / Set a new password --- */
+/* Sign Up (left) and "Forgot password?" (right) on one row. */
+.auth-secondary-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.auth-link-button {
+  padding: 4px 0;
+  background: none;
+  border: none;
+  color: #8fa8f5;
+  font-size: 14px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.auth-link-button:hover {
+  color: #b3c4fa;
+}
+
+/* Each panel takes the form's place in the same narrow column. */
+#authScreen.is-forgot-password > :not(#forgotPasswordPanel),
+#authScreen.is-new-password > :not(#newPasswordPanel) {
+  display: none;
+}
+
+.auth-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.auth-panel[hidden] {
+  display: none;
+}
+
+.auth-panel .auth-link-button {
+  align-self: center;
+}
+
+.auth-panel-title {
+  margin: 0;
+  font-size: 22px;
+  outline: none;
+}
+
+.auth-panel-text {
+  margin: 0;
+  font-size: 16px;
+  line-height: 1.5;
+}
+
+.auth-panel-message {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.auth-panel-message:empty {
+  display: none;
+}
+
+.auth-panel-message.is-success {
+  color: #7bd88f;
+}
+
+.auth-primary-button {
+  margin-top: 4px;
+  padding: 12px;
+  font-size: 18px;
+  font-weight: bold;
+  background: #4169e1;
+  color: #fff;
+  border: 1px solid #4169e1;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.auth-primary-button:hover {
+  background: #5a7ff0;
+}
+
+.auth-primary-button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 /* Scroll-to-top button (see "Scroll to top" at the bottom of script.js).
    Bottom-LEFT so it never meets the phone "+" button (bottom-right).
    z-index 800 keeps it under the "+" (900) and every overlay, sheet and

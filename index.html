@@ -34,7 +34,11 @@
     <!-- Sign Up sits small, right under Password; Log In is the big
          primary button below it, with a gap between the two so they're
          hard to mix up (see "Login screen" in style.css). -->
-    <button id="signUpBtn" type="button">Sign Up</button>
+    <!-- Sign Up (left) and "Forgot password?" (right) share one row. -->
+    <div class="auth-secondary-row">
+      <button id="signUpBtn" type="button">Sign Up</button>
+      <button id="forgotPasswordLink" class="auth-link-button" type="button">Forgot password?</button>
+    </div>
     <button id="signInBtn" type="button">Log In</button>
     <div id="authError"></div>
     <!-- authNotice: one-time "Your account has been deleted." after
@@ -47,6 +51,29 @@
       <h2 class="signup-sent-title" tabindex="-1">Check your email</h2>
       <p class="signup-sent-text">We sent a confirmation link to <strong id="signUpSentEmail"></strong>. Open it to finish creating your Damda account. The email comes from Damda and may take a minute to arrive. If you don't see it, check your spam or junk folder.</p>
       <button id="signUpSentBackBtn" type="button">Back to log in</button>
+    </div>
+    <!-- forgotPasswordPanel: "Forgot password?" form. script.js adds
+         .is-forgot-password to #authScreen to swap it in. Messages are
+         set with textContent (never HTML). -->
+    <div id="forgotPasswordPanel" class="auth-panel" hidden>
+      <h2 class="auth-panel-title" tabindex="-1">Reset your password</h2>
+      <p class="auth-panel-text">Enter your email and we'll send you a link to set a new password.</p>
+      <input type="email" id="forgotPasswordEmail" placeholder="Email" aria-label="Email" autocomplete="email">
+      <button id="forgotPasswordSendBtn" class="auth-primary-button" type="button">Send reset link</button>
+      <p id="forgotPasswordMessage" class="auth-panel-message" role="status" aria-live="polite"></p>
+      <button id="forgotPasswordBackBtn" class="auth-link-button" type="button">Back to log in</button>
+    </div>
+    <!-- newPasswordPanel: shown after opening a reset link from the
+         email (Supabase's PASSWORD_RECOVERY). script.js adds
+         .is-new-password to #authScreen and keeps the app hidden until
+         the new password is saved. -->
+    <div id="newPasswordPanel" class="auth-panel" hidden>
+      <h2 class="auth-panel-title" tabindex="-1">Set a new password</h2>
+      <input type="password" id="newPasswordInput" placeholder="New password" aria-label="New password" autocomplete="new-password">
+      <input type="password" id="newPasswordConfirmInput" placeholder="Confirm password" aria-label="Confirm password" autocomplete="new-password">
+      <button id="newPasswordSaveBtn" class="auth-primary-button" type="button">Save new password</button>
+      <p id="newPasswordMessage" class="auth-panel-message" role="status" aria-live="polite"></p>
+      <button id="newPasswordBackBtn" class="auth-link-button" type="button">Back to log in</button>
     </div>
   </div>
 

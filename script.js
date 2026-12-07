@@ -1,5 +1,32 @@
 const SUPABASE_URL = 'https://frqqrpqwtuxdwizockzn.supabase.co' ;
 const SUPABASE_ANON_KEY = 'sb_publishable_w4vMi-reeCIjNY95HiWFDw_FnNdaRIc' ;
+// --- Email-link info from the URL (read BEFORE the client exists) ---
+// A password-reset link lands here as #access_token=...&type=recovery;
+// an expired/used link as #error=...&error_code=otp_expired. Supabase
+// reads (and may clear) the hash once the client below starts, so note
+// what kind of link this was first. Nothing else is taken from the URL.
+const PASSWORD_RECOVERY_STORAGE_KEY = 'damdaPasswordRecoveryPending';
+const startupAuthLink = (function () {
+  const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+  const queryParams = new URLSearchParams(window.location.search);
+  return {
+    isRecovery: hashParams.get('type') === 'recovery',
+    hasError: hashParams.has('error_code') || queryParams.has('error_code'),
+    hasAuthParams: hashParams.has('access_token') || hashParams.has('type') ||
+      hashParams.has('error') || hashParams.has('error_code') ||
+      queryParams.has('error') || queryParams.has('error_code') || queryParams.has('code')
+  };
+})();
+if (startupAuthLink.isRecovery) {
+  // Survives a reload of this tab, so the "Set a new password" screen
+  // can't be skipped by refreshing once the token is gone from the URL.
+  try {
+    sessionStorage.setItem(PASSWORD_RECOVERY_STORAGE_KEY, '1');
+  } catch (err) {
+    // Private mode etc.: the in-memory flag below still covers this load.
+  }
+}
+
 const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 // Contact address shown in the Privacy & Contact popup. This is the ONLY
@@ -10220,7 +10247,21 @@ async function signOut() {
 
 async function checkSession() {
   const { data } = await supabaseClient.auth.getSession();
+  // getSession() waits for Supabase to finish reading the URL, so the
+  // token can be cleaned out of the address bar now.
+  cleanAuthParamsFromUrl();
+  if (passwordRecoveryPending) {
+    if (data.session) {
+      showNewPasswordPanel();
+      return;
+    }
+    // The link didn't produce a session (expired/used): normal login.
+    clearPasswordRecoveryPending();
+  }
   showAuthOrApp(data.session);
+  if (!data.session && startupAuthLink.hasError) {
+    authError.textContent = 'That email link is invalid or has expired. If you were resetting your password, tap "Forgot password?" to get a new link.';
+  }
 }
 
 async function showAuthOrApp(session) {
@@ -10291,6 +10332,7 @@ async function showAuthOrApp(session) {
     setCoverSyncUser(null);
     libraryLoadState = 'idle';
     hideSignUpSent();
+    hideForgotPasswordPanel();
     authScreen.style.display = '';
     appScreen.style.display = 'none';
   }
@@ -10364,8 +10406,22 @@ supabaseClient.auth.onAuthStateChange((event, session) => {
   // TEMP: auth event debugging.
   console.debug('[auth] onAuthStateChange:', event);
 
+  // Opened a password-reset link: Supabase signed in with a temporary
+  // recovery session. Ask for a new password before loading anything.
+  if (event === 'PASSWORD_RECOVERY') {
+    setPasswordRecoveryPending();
+    cleanAuthParamsFromUrl();
+    showNewPasswordPanel();
+    return;
+  }
   if (event === 'SIGNED_OUT') {
+    clearPasswordRecoveryPending();
+    hideNewPasswordPanel();
     showAuthOrApp(null);
+    return;
+  }
+  // Until the new password is saved, no event may open the library.
+  if (passwordRecoveryPending) {
     return;
   }
   if (event === 'SIGNED_IN') {
@@ -10382,11 +10438,277 @@ supabaseClient.auth.onAuthStateChange((event, session) => {
     }
     return;
   }
-  // TOKEN_REFRESHED, USER_UPDATED, PASSWORD_RECOVERY, ...: nothing to load.
+  // TOKEN_REFRESHED, USER_UPDATED, ...: nothing to load.
 });
 
 signUpBtn.addEventListener('click', signUp);
 signInBtn.addEventListener('click', signIn);
+
+// --- Forgot password ---
+// Step 1 (login screen): ask Supabase to email a reset link. The reply
+// is the same whether or not the email has an account.
+// Step 2 (after opening the link): PASSWORD_RECOVERY / checkSession()
+// show #newPasswordPanel; the app stays hidden until updateUser()
+// succeeds, then showAuthOrApp() loads it like any other login (which
+// includes the account-switch cleanup).
+const PASSWORD_RESET_REDIRECT_URL = 'https://getdamda.com/';
+const forgotPasswordLink = document.getElementById('forgotPasswordLink');
+const forgotPasswordPanel = document.getElementById('forgotPasswordPanel');
+const forgotPasswordEmail = document.getElementById('forgotPasswordEmail');
+const forgotPasswordSendBtn = document.getElementById('forgotPasswordSendBtn');
+const forgotPasswordMessage = document.getElementById('forgotPasswordMessage');
+const forgotPasswordBackBtn = document.getElementById('forgotPasswordBackBtn');
+const newPasswordPanel = document.getElementById('newPasswordPanel');
+const newPasswordInput = document.getElementById('newPasswordInput');
+const newPasswordConfirmInput = document.getElementById('newPasswordConfirmInput');
+const newPasswordSaveBtn = document.getElementById('newPasswordSaveBtn');
+const newPasswordMessage = document.getElementById('newPasswordMessage');
+const newPasswordBackBtn = document.getElementById('newPasswordBackBtn');
+
+let passwordRecoveryPending = startupAuthLink.isRecovery || (function () {
+  try {
+    return sessionStorage.getItem(PASSWORD_RECOVERY_STORAGE_KEY) === '1';
+  } catch (err) {
+    return false;
+  }
+})();
+let newPasswordBusy = false;
+
+function setPasswordRecoveryPending() {
+  passwordRecoveryPending = true;
+  try {
+    sessionStorage.setItem(PASSWORD_RECOVERY_STORAGE_KEY, '1');
+  } catch (err) {
+    // In-memory flag still applies.
+  }
+}
+
+function clearPasswordRecoveryPending() {
+  passwordRecoveryPending = false;
+  try {
+    sessionStorage.removeItem(PASSWORD_RECOVERY_STORAGE_KEY);
+  } catch (err) {
+    // Nothing to clear.
+  }
+}
+
+// Removes the reset token (or link error) from the address bar once
+// Supabase has read it. Keeps the path and any unrelated query params.
+function cleanAuthParamsFromUrl() {
+  if (!startupAuthLink.hasAuthParams) {
+    return;
+  }
+  const url = new URL(window.location.href);
+  ['code', 'error', 'error_code', 'error_description'].forEach(function (key) {
+    url.searchParams.delete(key);
+  });
+  url.hash = '';
+  history.replaceState(history.state, '', url.pathname + url.search);
+}
+
+// Messages are plain text only (textContent), so an email address can
+// never be read as HTML.
+function setAuthPanelMessage(element, text, isSuccess) {
+  element.textContent = text;
+  element.classList.toggle('is-success', !!isSuccess);
+}
+
+function isAuthRateLimitError(error) {
+  return !!error && (error.status === 429 || error.code === 'over_email_send_rate_limit');
+}
+
+function showForgotPasswordPanel() {
+  hideSignUpSent();
+  authError.textContent = '';
+  forgotPasswordEmail.value = authEmail.value.trim();
+  setAuthPanelMessage(forgotPasswordMessage, '', false);
+  forgotPasswordPanel.hidden = false;
+  authScreen.classList.add('is-forgot-password');
+  forgotPasswordEmail.focus();
+}
+
+function hideForgotPasswordPanel() {
+  if (forgotPasswordPanel.hidden) {
+    return;
+  }
+  forgotPasswordPanel.hidden = true;
+  setAuthPanelMessage(forgotPasswordMessage, '', false);
+  authScreen.classList.remove('is-forgot-password');
+}
+
+async function sendPasswordResetEmail() {
+  if (forgotPasswordSendBtn.disabled) {
+    return;
+  }
+  const email = forgotPasswordEmail.value.trim();
+  if (!email) {
+    setAuthPanelMessage(forgotPasswordMessage, 'Please enter your email.', false);
+    forgotPasswordEmail.focus();
+    return;
+  }
+  setAuthPanelMessage(forgotPasswordMessage, '', false);
+  forgotPasswordSendBtn.disabled = true;
+  forgotPasswordSendBtn.textContent = 'Sending…';
+  let error = null;
+  try {
+    ({ error } = await supabaseClient.auth.resetPasswordForEmail(email, {
+      redirectTo: PASSWORD_RESET_REDIRECT_URL
+    }));
+  } catch (err) {
+    error = err;
+  } finally {
+    forgotPasswordSendBtn.disabled = false;
+    forgotPasswordSendBtn.textContent = 'Send reset link';
+  }
+  if (error) {
+    if (isAuthRateLimitError(error)) {
+      setAuthPanelMessage(forgotPasswordMessage, 'Please wait a minute before asking for another email.', false);
+    } else if (isAuthNetworkError(error)) {
+      setAuthPanelMessage(forgotPasswordMessage, 'You need to be online to reset your password.', false);
+    } else {
+      setAuthPanelMessage(forgotPasswordMessage, error.message || 'Couldn’t send the email. Please try again.', false);
+    }
+    return;
+  }
+  // Same wording for every email, so it never reveals which have accounts.
+  setAuthPanelMessage(forgotPasswordMessage,
+    'If an account exists for ' + email + ', we sent a reset link. It may take a minute and can land in spam or junk.', true);
+}
+
+forgotPasswordLink.addEventListener('click', showForgotPasswordPanel);
+forgotPasswordSendBtn.addEventListener('click', sendPasswordResetEmail);
+forgotPasswordEmail.addEventListener('keydown', function (event) {
+  if (event.key === 'Enter') {
+    sendPasswordResetEmail();
+  }
+});
+forgotPasswordBackBtn.addEventListener('click', function () {
+  authEmail.value = forgotPasswordEmail.value.trim() || authEmail.value;
+  hideForgotPasswordPanel();
+  forgotPasswordLink.focus();
+});
+
+function showNewPasswordPanel() {
+  hideSignUpSent();
+  hideForgotPasswordPanel();
+  authError.textContent = '';
+  // Hide the library even if it was already open in this tab.
+  appScreen.style.display = 'none';
+  authScreen.style.display = '';
+  newPasswordInput.value = '';
+  newPasswordConfirmInput.value = '';
+  setAuthPanelMessage(newPasswordMessage, '', false);
+  setNewPasswordBusy(false);
+  newPasswordPanel.hidden = false;
+  authScreen.classList.add('is-new-password');
+  newPasswordInput.focus();
+}
+
+function hideNewPasswordPanel() {
+  newPasswordInput.value = '';
+  newPasswordConfirmInput.value = '';
+  setAuthPanelMessage(newPasswordMessage, '', false);
+  newPasswordPanel.hidden = true;
+  authScreen.classList.remove('is-new-password');
+}
+
+function setNewPasswordBusy(busy) {
+  newPasswordBusy = busy;
+  newPasswordSaveBtn.disabled = busy;
+  newPasswordInput.disabled = busy;
+  newPasswordConfirmInput.disabled = busy;
+  newPasswordSaveBtn.textContent = busy ? 'Saving…' : 'Save new password';
+}
+
+function showNewPasswordError(text, focusInput) {
+  setAuthPanelMessage(newPasswordMessage, text, false);
+  if (focusInput) {
+    focusInput.focus();
+  }
+}
+
+async function submitNewPassword() {
+  if (newPasswordBusy) {
+    return;
+  }
+  const password = newPasswordInput.value;
+  if (!password) {
+    showNewPasswordError('Please enter a new password.', newPasswordInput);
+    return;
+  }
+  if (password !== newPasswordConfirmInput.value) {
+    showNewPasswordError('The two passwords don’t match.', newPasswordConfirmInput);
+    return;
+  }
+  setAuthPanelMessage(newPasswordMessage, '', false);
+  setNewPasswordBusy(true);
+  let error = null;
+  try {
+    // Strength/length rules are Supabase's, exactly as at sign-up.
+    ({ error } = await supabaseClient.auth.updateUser({ password: password }));
+  } catch (err) {
+    error = err;
+  }
+  if (error) {
+    setNewPasswordBusy(false);
+    if (isAuthNetworkError(error)) {
+      showNewPasswordError('You need to be online to set a new password.', null);
+    } else if (error.name === 'AuthSessionMissingError' || error.status === 401 || error.status === 403) {
+      showNewPasswordError('This reset link has expired or was already used. Go back to log in and tap "Forgot password?" to get a new link.', null);
+      newPasswordBackBtn.focus();
+    } else {
+      showNewPasswordError(error.message || 'Couldn’t save your new password. Please try again.', newPasswordInput);
+    }
+    return;
+  }
+
+  // Saved. Keep the form locked, confirm, then open the app.
+  newPasswordInput.value = '';
+  newPasswordConfirmInput.value = '';
+  setAuthPanelMessage(newPasswordMessage, 'Password updated.', true);
+  newPasswordBackBtn.hidden = true;
+  const { data } = await supabaseClient.auth.getSession();
+  setTimeout(function () {
+    clearPasswordRecoveryPending();
+    hideNewPasswordPanel();
+    setNewPasswordBusy(false);
+    newPasswordBackBtn.hidden = false;
+    const session = data && data.session;
+    if (session && session.user.id === appSessionUserId) {
+      // This tab already had this same account's library loaded.
+      authScreen.style.display = 'none';
+      appScreen.style.display = '';
+    } else {
+      // The normal login path, with its account-switch cleanup.
+      showAuthOrApp(session || null);
+    }
+  }, 1200);
+}
+
+newPasswordSaveBtn.addEventListener('click', submitNewPassword);
+[newPasswordInput, newPasswordConfirmInput].forEach(function (input) {
+  input.addEventListener('keydown', function (event) {
+    if (event.key === 'Enter') {
+      submitNewPassword();
+    }
+  });
+});
+
+// Leave without setting a password: end the temporary recovery session
+// on this device only (scope 'local' leaves other devices signed in).
+newPasswordBackBtn.addEventListener('click', async function () {
+  clearPasswordRecoveryPending();
+  hideNewPasswordPanel();
+  try {
+    await supabaseClient.auth.signOut({ scope: 'local' });
+  } catch (err) {
+    // SIGNED_OUT normally resets the screen; make sure it's the login.
+  }
+  if (appSessionUserId === null) {
+    showAuthOrApp(null);
+  }
+  authPassword.focus();
+});
 
 // --- Log out ---
 // #logoutBtn sits at the top of Settings. It asks "Log out?" first and
