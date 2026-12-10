@@ -40,7 +40,7 @@
  * most once per account.
  */
 
-import { createAdminClient, verifyAuth } from "npm:@supabase/server@1/core";
+import { createAdminClient, verifyAuth } from "npm:@supabase/server@1.10.0/core";
 
 // ---- Configuration ---------------------------------------------------------
 
