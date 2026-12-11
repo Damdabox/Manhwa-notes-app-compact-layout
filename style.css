@@ -4180,6 +4180,19 @@ body.private-mode #manhwaList {
   color: #b3c4fa;
 }
 
+/* "By signing up, you agree to our Privacy Policy." under Log In. */
+.auth-privacy-note {
+  margin: 0;
+  color: #bbb;
+  font-size: 13px;
+  text-align: center;
+}
+
+.auth-privacy-note .auth-link-button {
+  padding: 0;
+  font-size: inherit;
+}
+
 /* Each panel takes the form's place in the same narrow column. */
 #authScreen.is-forgot-password > :not(#forgotPasswordPanel),
 #authScreen.is-new-password > :not(#newPasswordPanel) {

@@ -40,6 +40,9 @@
       <button id="forgotPasswordLink" class="auth-link-button" type="button">Forgot password?</button>
     </div>
     <button id="signInBtn" type="button">Log In</button>
+    <!-- Opens the same Privacy & Contact popup as the footer link (see
+         "Privacy & Contact" in script.js). -->
+    <p class="auth-privacy-note">By signing up, you agree to our <button id="authPrivacyLink" class="auth-link-button" type="button">Privacy Policy</button>.</p>
     <div id="authError"></div>
     <!-- authNotice: one-time "Your account has been deleted." after
          Settings > Account > Delete my account. Filled in by script.js. -->
@@ -1106,7 +1109,7 @@ The End"></textarea>
         We don't sell personal data. Damda has no ads and no ad trackers, and it doesn't use analytics tools.</p>
 
         <p><strong>Deleting your account</strong><br>
-        Deleting an entry also deletes its cover image from storage. To delete everything, go to Settings, then Account, then Delete my account. You'll need to enter your password again. This permanently deletes your login, all your entries and Quick Notes, your lists, and every image you uploaded. It can't be undone.</p>
+        Deleting an entry also deletes its cover image from storage. To delete everything, go to Settings, then Account, then Delete my account. You'll need to enter your password again. This permanently deletes your login, all your entries and Quick Notes, your lists, every image you uploaded, and your link lookup counts. It can't be undone.</p>
 
         <p><strong>Contact and changes</strong><br>
         Questions, bugs or feedback? Email us at <a id="privacyContactEmailLink" class="privacy-contact-link"></a>.<br>
@@ -1136,7 +1139,7 @@ The End"></textarea>
     <button type="button" id="syncErrorBannerClose" class="sync-error-banner-close" aria-label="Dismiss">&times;</button>
   </div>
 
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/dist/umd/supabase.min.js" integrity="sha384-WNkkpSDVun++lc5olg6hk3UJoG6WIndnfdfLtjOTYBJYWqroRMUETn46wGgXAmM5" crossorigin="anonymous"></script>
   <script src="script.js"></script>
 
   <!-- Registers service-worker.js, which forces the installed home-screen

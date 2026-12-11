@@ -11614,7 +11614,12 @@ const privacyContactEmailLink = document.getElementById('privacyContactEmailLink
 privacyContactEmailLink.href = 'mailto:' + CONTACT_EMAIL;
 privacyContactEmailLink.textContent = CONTACT_EMAIL;
 
+// Whichever link opened the popup (footer, login screen or Settings),
+// so closing it returns focus there instead of jumping to the footer.
+let privacyModalOpener = null;
+
 function openPrivacyModal() {
+  privacyModalOpener = document.activeElement;
   privacyModalOverlay.style.display = 'flex';
   privacyModalCloseButton.focus();
 }
@@ -11624,10 +11629,15 @@ function closePrivacyModal() {
     return;
   }
   privacyModalOverlay.style.display = 'none';
-  privacyLinkButton.focus();
+  const opener = privacyModalOpener && document.contains(privacyModalOpener)
+    ? privacyModalOpener
+    : privacyLinkButton;
+  privacyModalOpener = null;
+  opener.focus();
 }
 
 privacyLinkButton.addEventListener('click', openPrivacyModal);
+document.getElementById('authPrivacyLink').addEventListener('click', openPrivacyModal);
 privacyModalCloseButton.addEventListener('click', closePrivacyModal);
 privacyModalCloseX.addEventListener('click', closePrivacyModal);
 
@@ -12401,6 +12411,16 @@ function buildAccountSettingsPage() {
   });
   passwordField.appendChild(passwordForm);
   page.appendChild(passwordField);
+
+  // Privacy & Contact: opens the same popup as the footer link (see
+  // "Privacy & Contact" near the end of this file).
+  const privacyField = makeSettingsElement('div', 'settings-field');
+  privacyField.appendChild(makeSettingsElement('p', 'settings-field-label', 'Privacy & Contact'));
+  const privacyButton = makeSettingsElement('button', 'settings-button', 'Read the privacy policy');
+  privacyButton.type = 'button';
+  privacyButton.addEventListener('click', openPrivacyModal);
+  privacyField.appendChild(privacyButton);
+  page.appendChild(privacyField);
 
   // "Delete my account", below a divider (see "Settings: Delete my
   // account" at the end of this file).
