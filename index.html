@@ -1062,40 +1062,55 @@ The End"></textarea>
       </div>
 
       <div class="privacy-modal-body">
-        <p><em>Last updated: November 22, 2026</em></p>
+        <p><em>Last updated: December 10, 2026</em></p>
 
         <p><strong>What Damda is</strong><br>
-        Damda (getdamda.com) is a personal tool for keeping track of your own reading and watching: your titles, notes, links, tags and lists. It doesn't host, provide or recommend any content.</p>
+        Damda (getdamda.com) is a personal tool for keeping track of what you read and watch. It doesn't host, provide or recommend any content.</p>
 
-        <p><strong>What I store</strong><br>
-        Your account: your email address and password. Your password is handled by my login provider, so I never see it.<br>
-        Your library: the entries and lists you create, including titles, authors, chapters, links, tags, ratings, notes, scenes and character names.<br>
-        Your images: cover and character images you choose. They are resized and stored in private cloud storage so they appear on all your devices. Only your account can access them.<br>
-        Video thumbnails: for video links, the web address of a preview picture (see "Video thumbnails" below).</p>
+        <p><strong>What we collect</strong><br>
+        Your account: your email address and a password. Your password goes straight to Supabase Auth, our login service. We never see it in plain text.<br>
+        What you save: your entries (titles, notes, links, status, progress, tags, ratings, scenes, characters and cover images), your lists, and your Quick Notes.</p>
 
-        <p><strong>What's saved on your device</strong><br>
-        To make Damda fast and usable offline, your browser keeps copies of your images, changes that are waiting to upload, your login session and your display settings (like card size and cover dimming). This stays on your device. Deleting your account clears it on the device you delete it from.</p>
+        <p><strong>Where it's stored</strong><br>
+        Your account, entries, Quick Notes, lists and images are stored with Supabase. Images are resized before upload. Your data is only accessible to your own account. Other users can't see it. Lists are private, and there is no way to share them. As the person running Damda, I can technically see what's in the database. I only look at an account's data if you ask me to help with a problem.</p>
 
-        <p><strong>Where it lives and who handles it</strong><br>
-        Your data and images are stored with Supabase, a hosted database and storage service, which also handles logins and sends account emails such as sign-up confirmations. The Damda website, getdamda.com, is served by GitHub Pages. Like most hosting providers, these services may keep their own technical logs, such as IP addresses.</p>
+        <p><strong>Emails</strong><br>
+        Sign-up confirmation and password-reset emails are sent through Resend, from no-reply@getdamda.com.</p>
 
-        <p><strong>Video thumbnails</strong><br>
-        When you save a link to a video, Damda tries to find a preview picture for it. For YouTube links, Damda builds the picture's address itself. For other sites, it sends the link to a small function of mine, which reads that page to find its preview picture. The function doesn't record your link or the site's name. Only the picture's address is saved in your entry, and I don't keep copies of the pictures. Thumbnails load directly from the website you saved, which can see that your browser asked for the picture.</p>
+        <p><strong>On your device</strong><br>
+        To keep Damda fast and working offline, your browser or phone keeps:<br>
+        &bull; your login session<br>
+        &bull; copies of your cover and character images<br>
+        &bull; changes that are waiting to sync<br>
+        &bull; remembered settings, like the last entry type you picked, card size and cover dimming<br>
+        &bull; a short record of recent link lookups.<br>
+        When you log out, your login session, the remembered entry type and the link lookup record are cleared. Saved images, unsynced changes and the card size and dimming settings stay on the device, so any unsynced changes can upload the next time you log in. Deleting your account clears all of it from the device you delete it on.</p>
 
-        <p><strong>Who can see your data</strong><br>
-        Other users can't. As the person running Damda, I can technically see what is stored in the database. I don't browse people's libraries, and I would only look at an account's data if you ask me to help with a problem.</p>
+        <p><strong>Link previews</strong><br>
+        When you save a video or link, Damda tries to find its title and preview image.<br>
+        &bull; For most links, the link is sent to Damda's server, which reads the page's title and preview image. We don't keep the link. We only keep a daily count of lookups for each account, to set a fair daily limit.<br>
+        &bull; For YouTube links, your browser asks YouTube for the title directly. The link isn't sent to Damda's server.<br>
+        &bull; Thumbnails then load from the original site or from YouTube.<br>
+        This means those sites can see that your device made a request.</p>
 
-        <p><strong>What I don't do</strong><br>
-        I don't sell your data, I don't share it with advertisers, and I don't use analytics, advertising or tracking tools. If that ever changes, I'll update this page before it does.</p>
+        <p><strong>Hosting and services</strong><br>
+        These companies handle data for us so Damda can run:<br>
+        &bull; GitHub Pages hosts the website.<br>
+        &bull; Cloudflare runs our domain's DNS and email forwarding.<br>
+        &bull; Supabase stores your account and data, and handles logins.<br>
+        &bull; Resend sends our account emails.<br>
+        &bull; jsDelivr serves a code library the app needs to work.<br>
+        Like most online services, they may keep their own technical logs, such as IP addresses.</p>
 
-        <p><strong>Deleting your data</strong><br>
-        Deleting an entry also deletes its cover and character images from cloud storage. You can delete your whole account yourself in Settings, under Account, with Delete my account. That permanently deletes your login, entries, lists, notes and images, and it can't be undone. If you have any trouble, email me and I'll help.</p>
+        <p><strong>No ads, no selling</strong><br>
+        We don't sell personal data. Damda has no ads and no ad trackers, and it doesn't use analytics tools.</p>
 
-        <!-- TODO (Joshua): confirm the contact email for Damda. The address
-             shown here comes from CONTACT_EMAIL at the top of script.js and
-             was left unchanged during the rename. -->
-        <p><strong>Contact</strong><br>
-        Questions, bugs or feedback? Email me at <a id="privacyContactEmailLink" class="privacy-contact-link"></a>.</p>
+        <p><strong>Deleting your account</strong><br>
+        Deleting an entry also deletes its cover image from storage. To delete everything, go to Settings, then Account, then Delete my account. You'll need to enter your password again. This permanently deletes your login, all your entries and Quick Notes, your lists, and every image you uploaded. It can't be undone.</p>
+
+        <p><strong>Contact and changes</strong><br>
+        Questions, bugs or feedback? Email us at <a id="privacyContactEmailLink" class="privacy-contact-link"></a>.<br>
+        If anything here changes, we'll update this page and the date at the top.</p>
       </div>
 
       <button id="privacyModalCloseButton" type="button" class="privacy-modal-close-button">Close</button>

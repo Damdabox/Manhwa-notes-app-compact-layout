@@ -31,7 +31,7 @@ const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_
 
 // Contact address shown in the Privacy & Contact popup. This is the ONLY
 // place it's written - change it here and the mailto: link updates too.
-const CONTACT_EMAIL = 'appdamda@gmail.com';
+const CONTACT_EMAIL = 'hello@getdamda.com';
 
 // These two settings control the size of EVERY image uploaded to the
 // cloud (covers and character pictures). resizeImageForUpload() shrinks
