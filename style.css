@@ -472,6 +472,114 @@ body.quick-note-scroll-lock {
   width: 100%;
 }
 
+/* --- Paste a link (Add Entry form) ---
+   The big main field, its small preview (cover, title, chapter count,
+   MangaUpdates credit) and the plain "Couldn't read that link" message.
+   See "Paste a link" in script.js. Each one that sets its own display
+   also gets a [hidden] rule, so the hidden attribute still hides it. */
+.link-paste-box {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.link-paste-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 12px;
+  font-size: 17px;
+  background: #fff;
+  color: navy;
+}
+
+.link-preview-card {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 10px;
+  border: 1px solid #444;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.link-preview-card[hidden],
+.link-preview-image[hidden],
+.link-preview-message[hidden],
+.link-preview-meta[hidden],
+.details-credit[hidden] {
+  display: none;
+}
+
+.link-preview-image {
+  flex: none;
+  width: 64px;
+  height: 90px;
+  object-fit: cover;
+  border-radius: 4px;
+  background: #333;
+}
+
+.link-preview-text {
+  min-width: 0;
+}
+
+.link-preview-title {
+  margin: 0;
+  font-weight: bold;
+  overflow-wrap: anywhere;
+}
+
+.link-preview-meta {
+  margin: 4px 0 0;
+  font-size: 14px;
+  color: #ccc;
+}
+
+.link-preview-message {
+  margin: 0;
+  font-size: 14px;
+  color: #ddd;
+}
+
+/* "Details from MangaUpdates": form preview and detail page. */
+.details-credit {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: #aaa;
+}
+
+.details-credit a {
+  color: inherit;
+  text-decoration: underline;
+}
+
+/* "More details": the rest of the old fields, closed by default. Inside,
+   the fields flow exactly like they did as direct children of .form. */
+.more-details {
+  flex-basis: 100%;
+}
+
+.more-details > summary {
+  cursor: pointer;
+  padding: 4px 0;
+  font-weight: bold;
+}
+
+.more-details-body {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+/* Bulk Add: which way the paste will be read. */
+.bulk-add-mode-hint {
+  margin: 0;
+  font-size: 13px;
+  color: #ccc;
+}
+
 #tagInput {
   flex: 1;
   padding: 8px;
@@ -2670,7 +2778,32 @@ body.private-mode #manhwaList {
   .add-entry-sheet-overlay .tag-input-row { order: 7; }
   #tagsPreview                   { order: 8; }
   #addButton                     { order: 9; }
+  .add-entry-sheet-overlay .link-paste-box { order: 3; }
+  .add-entry-sheet-overlay .more-details   { order: 4; }
   .add-entry-sheet-secondary-row { order: 10; }
+
+  /* Inside "More details" the fields stack one per row, same as the
+     rest of the sheet. The order rules above (#titleInput etc.) still
+     apply within this box, in the same order. */
+  .add-entry-sheet-overlay .more-details-body {
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .add-entry-sheet-overlay .more-details-body > * {
+    flex: none;
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .add-entry-sheet-overlay .link-paste-input {
+    padding: 14px 16px;
+    border: none;
+    border-radius: 10px;
+    background: #333;
+    color: #fff;
+    font-size: 16px;
+  }
 
   .add-entry-sheet-header {
     display: flex;

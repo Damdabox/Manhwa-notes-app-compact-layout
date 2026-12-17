@@ -138,6 +138,8 @@ const detailStatusBadge = document.getElementById('detailStatusBadge');
 const detailChapter = document.getElementById('detailChapter');
 const detailAuthor = document.getElementById('detailAuthor');
 const detailLink = document.getElementById('detailLink');
+const detailDetailsCredit = document.getElementById('detailDetailsCredit');
+const detailDetailsCreditLink = document.getElementById('detailDetailsCreditLink');
 const detailTags = document.getElementById('detailTags');
 const detailRating = document.getElementById('detailRating');
 const linkPopup = document.getElementById('linkPopup');
@@ -1189,6 +1191,23 @@ function formatProgressText(entry) {
 
   // Manhwa (and, as a safe fallback, anything else) uses Chapter #.
   return entry.chapter ? ('Ch. ' + entry.chapter) : '';
+}
+
+// formatProgressText() plus the MangaUpdates chapter count, only when one
+// was saved (entry.totalChapters): "Ch. 12 / 74" for Manhwa ("74 ch." if
+// no chapter is typed), "Vol. 3, Pg. 45 · 74 ch." for Other Comics.
+// Videos never get one. The count is separate from reading progress.
+function formatProgressWithTotal(entry) {
+  const progress = formatProgressText(entry);
+  const total = Number.isInteger(entry.totalChapters) && entry.totalChapters > 0 &&
+    entry.type !== 'Videos' && entry.type !== 'Note' ? entry.totalChapters : 0;
+  if (!total) {
+    return progress;
+  }
+  if (entry.type === 'Manhwa' && entry.chapter) {
+    return progress + ' / ' + total;
+  }
+  return progress ? progress + ' \u00b7 ' + total + ' ch.' : total + ' ch.';
 }
 
 // Which entry (if any) is currently shown as editable inputs instead
@@ -3819,12 +3838,14 @@ function forgetCachedImageUrl(comicId) {
   }
 }
 
-// --- Video thumbnails ---
-// Videos only. A Video entry with a link gets an automatic thumbnail
-// (entry.thumbnailUrl), shown only when the user hasn't picked their own
-// cover (hasImage). YouTube links are worked out locally with no network
-// call; anything else asks the "link-preview" Edge Function, always
-// through the polite queue (spacing, limits, backoff). YouTube links
+// --- Link covers (thumbnails) ---
+// Manhwa, Other Comics and Videos. An entry with a link gets an automatic
+// cover (entry.thumbnailUrl) when it's added or its link is edited - never
+// by a background sweep, except old Videos (see backfillVideoThumbnails()).
+// It's shown only when the user hasn't picked their own cover (hasImage).
+// YouTube links are worked out locally with no network call; anything
+// else asks the "link-preview-v2" Edge Function, always through the
+// polite queue (spacing, limits, backoff). YouTube links
 // never go to that function: Bulk Add's title lookup for them asks
 // YouTube's oEmbed endpoint instead, through the same queue. All three
 // fields below are optional, so older entries stay valid:
@@ -3832,6 +3853,9 @@ function forgetCachedImageUrl(comicId) {
 //   thumbnailForLink  - the link that thumbnailUrl belongs to
 //   thumbnailTriedFor - a link the function said has no thumbnail, so it
 //                       isn't asked again until the link changes
+//   totalChapters     - chapter count from MangaUpdates (a number), saved
+//                       only when MangaUpdates answered for the link
+//   detailsSource     - "mangaupdates" when those details came from there
 // None of this calls touchEntry(), so the shelf order never changes.
 
 const THUMBNAIL_FUNCTION_TIMEOUT_MS = 8000;
@@ -4007,10 +4031,19 @@ async function isLoggedInForThumbnails() {
   }
 }
 
-// Asks the link-preview Edge Function. Never throws. Only ever called by
+// The extra details link-preview-v2 can send: a chapter count (MangaUpdates
+// links only) and where they came from. Anything unexpected becomes null.
+function readLinkDetails(data) {
+  const source = data && data.source === 'mangaupdates' ? 'mangaupdates' : null;
+  const count = data && data.chapterCount;
+  const chapterCount = source && Number.isInteger(count) && count > 0 && count <= 100000 ? count : null;
+  return { chapterCount: chapterCount, source: source };
+}
+
+// Asks the link-preview-v2 Edge Function. Never throws. Only ever called by
 // the polite queue below (runThumbnailQueueItem), never directly. Returns
 //   { thumbnailUrl: string|null, failure: string|null, reason: string|null,
-//     title: string|null }
+//     title: string|null, chapterCount: number|null, source: string|null }
 // thumbnailUrl is only set if isSafeThumbnailUrl() passes. title is the
 // page title the function found (any answer that reached it), used by
 // Bulk Add's temporary video titles. failure is:
@@ -4045,7 +4078,7 @@ async function fetchThumbnailViaFunction(link) {
       invokeOptions.signal = controller.signal;
     }
     const outcome = await Promise.race([
-      supabaseClient.functions.invoke('link-preview', invokeOptions),
+      supabaseClient.functions.invoke('link-preview-v2', invokeOptions),
       timeout
     ]);
 
@@ -4072,19 +4105,23 @@ async function fetchThumbnailViaFunction(link) {
     }
 
     const title = data && typeof data.title === 'string' ? data.title : null;
+    const details = readLinkDetails(data);
     if (data && isSafeThumbnailUrl(data.thumbnailUrl)) {
-      return { thumbnailUrl: data.thumbnailUrl, failure: null, reason: null, title: title };
+      return { thumbnailUrl: data.thumbnailUrl, failure: null, reason: null, title: title,
+        chapterCount: details.chapterCount, source: details.source };
     }
     const reason = data && data.reason;
     if (reason === 'daily_limit' || reason === 'unavailable') {
       return { thumbnailUrl: null, failure: reason, reason: reason };
     }
     if (reason === 'no_image' || reason === 'not_html' || reason === 'blocked_url') {
-      return { thumbnailUrl: null, failure: 'permanent', reason: reason, title: title };
+      return { thumbnailUrl: null, failure: 'permanent', reason: reason, title: title,
+        chapterCount: details.chapterCount, source: details.source };
     }
     if (data && !reason) {
       // Answered fine, but the thumbnail wasn't a usable https image.
-      return { thumbnailUrl: null, failure: 'permanent', reason: 'no_image', title: title };
+      return { thumbnailUrl: null, failure: 'permanent', reason: 'no_image', title: title,
+        chapterCount: details.chapterCount, source: details.source };
     }
     return { thumbnailUrl: null, failure: 'transient', reason: reason || 'function_error' };
   } catch (err) {
@@ -4363,7 +4400,7 @@ function stopLinkPreviewForToday() {
 // --- The queue itself (in memory, this page session) ---
 const thumbnailQueue = [];                  // waiting items, oldest first
 const thumbnailQueueByKey = new Map();      // url key -> item (waiting or running)
-const thumbnailResultsByUrl = new Map();    // url key -> thumbnail found this session
+const thumbnailResultsByUrl = new Map();    // url key -> { thumbnailUrl, title, chapterCount, source } found this session
 const thumbnailHostLastRequestAt = new Map();
 const thumbnailRecentRequestTimes = [];     // for the per-minute limit
 let thumbnailLastRequestAt = 0;
@@ -4373,7 +4410,7 @@ let thumbnailQueuePausedUntil = 0;
 let thumbnailConsecutiveErrors = 0;
 let thumbnailQueueGeneration = 0;
 
-// Returns a promise for { thumbnailUrl, definitive, title? } - the same promise
+// Returns a promise for { thumbnailUrl, definitive, title?, chapterCount?, source? } - the same promise
 // for every caller asking about the same URL. Resolves with "retry
 // later" straight away if the URL is on hold or today's limit is used up.
 function queueThumbnailLookup(link) {
@@ -4385,7 +4422,7 @@ function queueThumbnailLookup(link) {
     return Promise.resolve(THUMBNAIL_RETRY_LATER);
   }
   if (thumbnailResultsByUrl.has(urlKey)) {
-    return Promise.resolve({ thumbnailUrl: thumbnailResultsByUrl.get(urlKey), definitive: true });
+    return Promise.resolve(Object.assign({ definitive: true }, thumbnailResultsByUrl.get(urlKey)));
   }
   const existing = thumbnailQueueByKey.get(urlKey);
   if (existing) {
@@ -4497,15 +4534,21 @@ async function runThumbnailQueueItem(item) {
     if (generation !== thumbnailQueueGeneration) {
       return;
     }
+    const found = {
+      thumbnailUrl: outcome.thumbnailUrl || null,
+      title: outcome.title || null,
+      chapterCount: outcome.chapterCount || null,
+      source: outcome.source || null
+    };
     if (outcome.thumbnailUrl) {
       thumbnailConsecutiveErrors = 0;
       forgetThumbnailLookupFailure(item.urlKey);
-      thumbnailResultsByUrl.set(item.urlKey, outcome.thumbnailUrl);
-      item.resolve({ thumbnailUrl: outcome.thumbnailUrl, definitive: true, title: outcome.title || null });
+      thumbnailResultsByUrl.set(item.urlKey, found);
+      item.resolve(Object.assign({ definitive: true }, found));
     } else if (outcome.failure === 'permanent') {
       thumbnailConsecutiveErrors = 0;
       recordThumbnailLookupFailure(item.urlKey, outcome.reason, true);
-      item.resolve({ thumbnailUrl: null, definitive: true, title: outcome.title || null });
+      item.resolve(Object.assign({ definitive: true }, found));
     } else if (outcome.failure === 'daily_limit') {
       // The server's per-user daily limit: not this link's fault, so no
       // per-URL record and no error count. Stop link-preview lookups until
@@ -4576,9 +4619,17 @@ document.addEventListener('visibilitychange', function () {
   }
 });
 
+// The entry types that can have a link cover (everything but Quick Notes).
+const LINK_COVER_TYPES = ['Manhwa', 'Other Comics', 'Videos'];
+
+function canHaveLinkCover(entry) {
+  return !!entry && LINK_COVER_TYPES.indexOf(entry.type) !== -1;
+}
+
 // No network: a thumbnail this entry's link already has somewhere -
 // a YouTube link, or another entry with the same (normalized) link that
-// already saved a thumbnail or a "no thumbnail" answer. null if none.
+// already saved a thumbnail or a "no thumbnail" answer (its MangaUpdates
+// chapter count comes along too). null if none.
 function findThumbnailWithoutLookup(link, entryId) {
   const youTubeThumbnail = getYouTubeThumbnail(link);
   if (youTubeThumbnail) {
@@ -4590,29 +4641,55 @@ function findThumbnailWithoutLookup(link, entryId) {
   }
   for (let i = 0; i < manhwaEntries.length; i++) {
     const other = manhwaEntries[i];
-    if (!other || other.id === entryId || other.type !== 'Videos') {
+    if (!other || other.id === entryId || !canHaveLinkCover(other)) {
       continue;
     }
+    const otherDetails = {
+      chapterCount: other.detailsSource === 'mangaupdates' ? (other.totalChapters || null) : null,
+      source: other.detailsSource === 'mangaupdates' ? 'mangaupdates' : null
+    };
     if (other.thumbnailForLink && isSafeThumbnailUrl(other.thumbnailUrl) &&
         normalizeThumbnailLookupUrl(other.thumbnailForLink) === urlKey) {
-      return { thumbnailUrl: other.thumbnailUrl, definitive: true };
+      return Object.assign({ thumbnailUrl: other.thumbnailUrl, definitive: true }, otherDetails);
     }
     if (other.thumbnailTriedFor && normalizeThumbnailLookupUrl(other.thumbnailTriedFor) === urlKey) {
-      return { thumbnailUrl: null, definitive: true };
+      return Object.assign({ thumbnailUrl: null, definitive: true }, otherDetails);
     }
   }
   return null;
 }
 
-// Removes every thumbnail field. Returns true if anything was removed.
+// Removes every thumbnail field (and the MangaUpdates details that
+// belong to the same link). Returns true if anything was removed.
 function clearThumbnailFields(entry) {
   const hadAny = entry.thumbnailUrl !== undefined ||
     entry.thumbnailForLink !== undefined ||
-    entry.thumbnailTriedFor !== undefined;
+    entry.thumbnailTriedFor !== undefined ||
+    entry.totalChapters !== undefined ||
+    entry.detailsSource !== undefined;
   delete entry.thumbnailUrl;
   delete entry.thumbnailForLink;
   delete entry.thumbnailTriedFor;
+  delete entry.totalChapters;
+  delete entry.detailsSource;
   return hadAny;
+}
+
+// Saves (or removes) the MangaUpdates details from one lookup result.
+// Only ever called for a link that was just looked up, so entries made
+// before this feature are never touched unless their link is edited.
+function applyLinkDetailsFields(entry, result) {
+  if (result && result.source === 'mangaupdates') {
+    entry.detailsSource = 'mangaupdates';
+    if (result.chapterCount) {
+      entry.totalChapters = result.chapterCount;
+    } else {
+      delete entry.totalChapters;
+    }
+  } else {
+    delete entry.detailsSource;
+    delete entry.totalChapters;
+  }
 }
 
 // One lookup per entry+link at a time, so an edit and the backfill
@@ -4633,7 +4710,7 @@ async function resolveThumbnailForEntry(entry) {
   if (!entry) {
     return;
   }
-  const link = entry.type === 'Videos' ? getValidVideoLink(entry.link) : '';
+  const link = canHaveLinkCover(entry) ? getValidVideoLink(entry.link) : '';
 
   if (!link) {
     if (clearThumbnailFields(entry)) {
@@ -4660,7 +4737,7 @@ async function resolveThumbnailForEntry(entry) {
     // Race guard: the entry may have been deleted, reloaded, or had its
     // link changed while we were waiting.
     const current = findEntryById(entryId);
-    if (!current || current.type !== 'Videos' || getValidVideoLink(current.link) !== link) {
+    if (!current || !canHaveLinkCover(current) || getValidVideoLink(current.link) !== link) {
       return;
     }
     if (!result.definitive || accountDeletionInProgress) {
@@ -4676,6 +4753,14 @@ async function resolveThumbnailForEntry(entry) {
       delete current.thumbnailForLink;
       current.thumbnailTriedFor = link;
     }
+    applyLinkDetailsFields(current, result);
+    // The progress label ("Ch. 12 / 74") may have changed too.
+    if (current.detailsSource && entryBeingEdited === null) {
+      renderList();
+    }
+    if (currentDetailEntry && currentDetailEntry.id === entryId) {
+      updateDetailLinkDetails(current);
+    }
     syncEntryToSupabase(current);
     refreshShownThumbnails(entryId);
   })().catch(function (err) {
@@ -4688,15 +4773,16 @@ async function resolveThumbnailForEntry(entry) {
   return lookup;
 }
 
-// After a Video's link (or type) was saved: look it up in the background.
+// After an entry was added or its link was edited: look up its cover
+// (and any MangaUpdates details) in the background.
 function scheduleThumbnailResolve(entry) {
   setTimeout(function () {
     resolveThumbnailForEntry(entry);
   }, 0);
 }
 
-// Bulk Add (Videos): a link pasted with no title gets a temporary one
-// ("Video from example.com"). This asks the polite queue for the page
+// Bulk Add / Add Entry: a link saved with no title gets a temporary one
+// ("Video from example.com", "Manhwa from example.com"). This asks the polite queue for the page
 // (a non-YouTube link already queued for its thumbnail shares that same
 // request) and swaps in the page's real title - but only if the title
 // is still the temporary one and the link hasn't changed, so anything
@@ -4735,6 +4821,8 @@ async function resolvePreviewTitleForEntry(entryId, link, temporaryTitle) {
 }
 
 // --- Thumbnail backfill (existing entries) ---
+// Videos only, as before: Manhwa / Other Comics entries are looked up
+// only when they're added or their link is edited, never swept here.
 // Once per page session, after entries load: every Video whose link has
 // no saved thumbnail (or "no thumbnail" answer) is handed to
 // resolveThumbnailForEntry(). YouTube links need no network; the rest
@@ -4780,7 +4868,7 @@ async function backfillVideoThumbnails() {
 const failedThumbnailUrls = new Set();
 
 function getDisplayableThumbnail(entry) {
-  if (!entry || entry.type !== 'Videos' || entry.hasImage || displayMode === 'private') {
+  if (!canHaveLinkCover(entry) || entry.hasImage || displayMode === 'private') {
     return null;
   }
   const url = entry.thumbnailUrl;
@@ -6524,6 +6612,20 @@ let characterImageWasRemoved = false;
 // "Quick Notes" section further down this file for why a small popup
 // made more sense for them than this full-page swap), so this function
 // only ever deals with actual comics now.
+// The detail page's progress line (with the MangaUpdates chapter count,
+// if saved) and the "Details from MangaUpdates" credit. Also called when a
+// background lookup finishes while this entry is open.
+function updateDetailLinkDetails(entry) {
+  const progressText = formatProgressWithTotal(entry);
+  detailChapter.textContent = progressText;
+  detailChapter.style.display = progressText ? '' : 'none';
+  const fromMangaUpdates = entry.detailsSource === 'mangaupdates';
+  detailDetailsCredit.hidden = !fromMangaUpdates;
+  if (fromMangaUpdates) {
+    detailDetailsCreditLink.href = getMangaUpdatesCreditUrl(entry.link);
+  }
+}
+
 function showDetailView(entry) {
   // Save the box onto the entry it was opened for BEFORE it's refilled:
   // covers opening another entry, and the Edit form's Save redrawing
@@ -6544,9 +6646,7 @@ function showDetailView(entry) {
   // 12" / "Vol. 3, Pg. 45" / "Ep. 6" depending on entry.type, or hides
   // this line entirely if the relevant progress field(s) are blank
   // (e.g. a Videos entry with no episode number).
-  const progressText = formatProgressText(entry);
-  detailChapter.textContent = progressText;
-  detailChapter.style.display = progressText ? '' : 'none';
+  updateDetailLinkDetails(entry);
 
   // Author: only meaningful for Manhwa / Other Comics (see
   // updateAuthorFieldVisibility() near the top of this file), and only
@@ -6939,7 +7039,6 @@ saveEntryEditButton.addEventListener('click', function () {
   saveDetailNotes(false);
   const entry = currentDetailEntry;
   const linkBeforeEdit = entry.link;
-  const typeBeforeEdit = entry.type;
 
   entry.title = editEntryTitle.value;
   entry.type = editEntryType.value;
@@ -6982,8 +7081,9 @@ saveEntryEditButton.addEventListener('click', function () {
   showDetailView(entry);
   renderList();
 
-  // Link or type changed: (re)look up the video thumbnail, or clear it.
-  if (entry.link !== linkBeforeEdit || entry.type !== typeBeforeEdit) {
+  // Link changed: (re)look up the cover, or clear it. A type change
+  // alone doesn't, so old entries are never looked up just by editing.
+  if (entry.link !== linkBeforeEdit) {
     scheduleThumbnailResolve(entry);
   }
 });
@@ -7971,7 +8071,7 @@ function buildListComicCard(list, entry) {
   card.appendChild(titleElement);
 
   if (!isNote) {
-    const progressText = formatProgressText(entry);
+    const progressText = formatProgressWithTotal(entry);
     if (progressText) {
       const infoRow = document.createElement('div');
       infoRow.className = 'entry-info-row';
@@ -8766,7 +8866,6 @@ function renderList() {
       saveButton.textContent = 'Save';
       saveButton.addEventListener('click', function () {
         const linkBeforeEdit = entry.link;
-        const typeBeforeEdit = entry.type;
         // Write the input values straight onto the entry object. Since
         // "entry" is the same object stored inside manhwaEntries (not
         // a copy), changing its properties here changes the real data
@@ -8824,8 +8923,9 @@ function renderList() {
         // not status.
         renderList();
 
-        // Link or type changed: (re)look up the video thumbnail, or clear it.
-        if (entry.link !== linkBeforeEdit || entry.type !== typeBeforeEdit) {
+        // Link changed: (re)look up the cover, or clear it. A type change
+        // alone doesn't, so old entries are never looked up just by editing.
+        if (entry.link !== linkBeforeEdit) {
           scheduleThumbnailResolve(entry);
         }
       });
@@ -8883,7 +8983,7 @@ function renderList() {
       // field(s) are blank (e.g. a Videos entry with no episode number
       // typed in) - in that case we skip adding the label at all,
       // rather than showing an empty span.
-      const progressText = formatProgressText(entry);
+      const progressText = formatProgressWithTotal(entry);
       if (progressText) {
         const chapterElement = document.createElement('span');
         chapterElement.className = 'entry-chapter';
@@ -9043,9 +9143,278 @@ function clearLastEntryType() {
 
 applyAddFormEntryType(loadLastEntryType());
 
+// --- Paste a link (Add Entry form) ---
+// The form's main field. Pasting (or typing) a link looks it up through
+// the polite queue (the same queueThumbnailLookup() thumbnails use, so
+// the entry saved from it reuses that one request) and shows a small
+// preview: cover, title, and the chapter count for MangaUpdates links.
+// The lookup fills Title and Reading link (under "More details") only
+// while they're empty or still hold what an earlier lookup put there -
+// never over anything typed. A link that can't be read shows a plain
+// message and opens "More details".
+const linkPasteInput = document.getElementById('linkPasteInput');
+const linkPreviewCard = document.getElementById('linkPreviewCard');
+const linkPreviewImage = document.getElementById('linkPreviewImage');
+const linkPreviewTitle = document.getElementById('linkPreviewTitle');
+const linkPreviewMeta = document.getElementById('linkPreviewMeta');
+const linkPreviewCredit = document.getElementById('linkPreviewCredit');
+const linkPreviewCreditLink = document.getElementById('linkPreviewCreditLink');
+const linkPreviewMessage = document.getElementById('linkPreviewMessage');
+const moreDetails = document.getElementById('moreDetails');
+
+const LINK_UNREADABLE_MESSAGE = "Couldn't read that link. Fill it in yourself.";
+const LINK_PASTE_TYPING_DELAY_MS = 700;
+
+let pastedLookupLink = '';     // the https link being / been looked up ('' = none)
+let pastedLookup = null;       // promise for its queue result
+let autoFilledTitle = '';      // what a lookup put in titleInput
+let autoFilledReadingLink = '';// what the paste put in linkInput
+let linkPasteTimer = null;
+
+// Where the "Details from MangaUpdates" credit points: the series page if
+// the link is one, otherwise the MangaUpdates home page.
+function getMangaUpdatesCreditUrl(link) {
+  const cleaned = getValidVideoLink(link);
+  try {
+    const host = new URL(cleaned).hostname.toLowerCase().replace(/\.$/, '').replace(/^www\./, '');
+    if (host === 'mangaupdates.com' && isSafeThumbnailUrl(cleaned)) {
+      return cleaned;
+    }
+  } catch (err) {
+    // Not a usable link: fall through to the home page.
+  }
+  return 'https://www.mangaupdates.com/';
+}
+
+// A page title, tidied: no control characters, single spaces, max 200.
+function cleanPreviewTitle(title) {
+  return typeof title === 'string'
+    ? title.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200)
+    : '';
+}
+
+// The paste box as { lookupLink, saveLink }:
+//   lookupLink - an https link the function may look up ('' if none)
+//   saveLink   - what to save as the entry's link: any http(s) link typed
+//                in full, or a bare "example.com/..." that passes the
+//                lookup checks. Plain words ("Tower of God") are never
+//                turned into a link.
+function readPasteBox() {
+  const raw = linkPasteInput.value.trim();
+  const cleaned = raw ? getValidVideoLink(raw) : '';
+  const lookupLink = isSafeThumbnailUrl(cleaned) ? cleaned : '';
+  const saveLink = (/^https?:\/\//i.test(raw) && cleaned) ? cleaned : lookupLink;
+  return { raw: raw, lookupLink: lookupLink, saveLink: saveLink };
+}
+
+function hideLinkPreview() {
+  linkPreviewCard.hidden = true;
+  linkPreviewMessage.hidden = true;
+  linkPreviewMessage.textContent = '';
+  linkPreviewImage.hidden = true;
+  linkPreviewImage.removeAttribute('src');
+}
+
+function showLinkPreviewMessage(text) {
+  linkPreviewCard.hidden = true;
+  linkPreviewMessage.textContent = text;
+  linkPreviewMessage.hidden = false;
+}
+
+function showLinkUnreadable() {
+  showLinkPreviewMessage(LINK_UNREADABLE_MESSAGE);
+  moreDetails.open = true;
+}
+
+// True if a lookup result has anything worth showing for this link.
+function isReadableLinkResult(result, link) {
+  return !!result && result.definitive &&
+    (isSafeThumbnailUrl(result.thumbnailUrl) || isUsablePageTitle(cleanPreviewTitle(result.title), link));
+}
+
+function showLinkPreview(result, link) {
+  const title = cleanPreviewTitle(result.title);
+  linkPreviewTitle.textContent = isUsablePageTitle(title, link) ? title : 'No title found';
+
+  if (isSafeThumbnailUrl(result.thumbnailUrl)) {
+    linkPreviewImage.onerror = function () {
+      linkPreviewImage.hidden = true;
+    };
+    linkPreviewImage.src = result.thumbnailUrl;
+    linkPreviewImage.hidden = false;
+  } else {
+    linkPreviewImage.hidden = true;
+    linkPreviewImage.removeAttribute('src');
+  }
+
+  const count = result.source === 'mangaupdates' ? result.chapterCount : null;
+  linkPreviewMeta.textContent = count ? pluralize(count, 'chapter') : '';
+  linkPreviewMeta.hidden = !count;
+
+  const fromMangaUpdates = result.source === 'mangaupdates';
+  linkPreviewCredit.hidden = !fromMangaUpdates;
+  if (fromMangaUpdates) {
+    linkPreviewCreditLink.href = getMangaUpdatesCreditUrl(link);
+  }
+
+  linkPreviewMessage.hidden = true;
+  linkPreviewCard.hidden = false;
+}
+
+// Puts the looked-up title into Title, unless something was typed there.
+function fillTitleFromLookup(result, link) {
+  const title = cleanPreviewTitle(result.title);
+  if (!isUsablePageTitle(title, link)) {
+    return;
+  }
+  if (titleInput.value.trim() === '' || titleInput.value === autoFilledTitle) {
+    titleInput.value = title;
+    autoFilledTitle = title;
+  }
+}
+
+// Runs when the paste box's link changes (paste, or a pause in typing).
+function handlePasteBoxChange() {
+  clearTimeout(linkPasteTimer);
+  linkPasteTimer = null;
+  const box = readPasteBox();
+
+  // Reading link follows the paste box while it's empty or untouched.
+  if (linkInput.value.trim() === '' || linkInput.value === autoFilledReadingLink) {
+    linkInput.value = box.saveLink;
+    autoFilledReadingLink = box.saveLink;
+  }
+
+  // Same link as the lookup already running / done: nothing to redo.
+  if (box.lookupLink && box.lookupLink === pastedLookupLink) {
+    return;
+  }
+  // A different link: forget the previous lookup's title (only if it
+  // wasn't typed over) and its preview.
+  if (autoFilledTitle && titleInput.value === autoFilledTitle) {
+    titleInput.value = '';
+  }
+  autoFilledTitle = '';
+  pastedLookupLink = box.lookupLink;
+  pastedLookup = null;
+
+  if (box.raw === '') {
+    hideLinkPreview();
+    return;
+  }
+  if (!box.lookupLink) {
+    showLinkUnreadable();
+    return;
+  }
+
+  const link = box.lookupLink;
+  showLinkPreviewMessage('Looking up that link…');
+  const lookup = queueThumbnailLookup(link);
+  pastedLookup = lookup;
+  lookup.then(function (result) {
+    // A newer link was pasted (or the form was reset) meanwhile.
+    if (pastedLookup !== lookup) {
+      return;
+    }
+    if (isReadableLinkResult(result, link)) {
+      showLinkPreview(result, link);
+      fillTitleFromLookup(result, link);
+    } else {
+      showLinkUnreadable();
+    }
+  }).catch(function (err) {
+    console.warn('Could not look up pasted link:', err);
+    if (pastedLookup === lookup) {
+      showLinkUnreadable();
+    }
+  });
+}
+
+linkPasteInput.addEventListener('paste', function () {
+  // The pasted text lands in the box right after this event.
+  setTimeout(handlePasteBoxChange, 0);
+});
+linkPasteInput.addEventListener('input', function () {
+  clearTimeout(linkPasteTimer);
+  linkPasteTimer = setTimeout(handlePasteBoxChange, LINK_PASTE_TYPING_DELAY_MS);
+});
+linkPasteInput.addEventListener('change', handlePasteBoxChange);
+linkPasteInput.addEventListener('keydown', function (event) {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    handlePasteBoxChange();
+  }
+});
+
+// Back to an empty paste box (after Add Entry). A lookup still running
+// carries on for the saved entry; only the form forgets it.
+function resetPasteBox() {
+  clearTimeout(linkPasteTimer);
+  linkPasteTimer = null;
+  linkPasteInput.value = '';
+  pastedLookupLink = '';
+  pastedLookup = null;
+  autoFilledTitle = '';
+  autoFilledReadingLink = '';
+  hideLinkPreview();
+  moreDetails.open = false;
+}
+
+// An entry saved from the form while (or after) its pasted link was
+// looked up: when the answer is in, save the cover, the MangaUpdates
+// details and - if the title is still the temporary one - the real
+// title. Only while the entry still has the link it was saved with.
+// Never throws.
+async function applyPastedLookupToEntry(entryId, savedLink, lookupLink, lookup, temporaryTitle) {
+  try {
+    const result = await lookup;
+    const current = findEntryById(entryId);
+    if (!current || accountDeletionInProgress || current.link !== savedLink ||
+        !result || !result.definitive) {
+      return;
+    }
+    // Marked against the saved link, so resolveThumbnailForEntry() doesn't
+    // look it up again unless the link is edited.
+    const coverLink = getValidVideoLink(savedLink);
+    if (isSafeThumbnailUrl(result.thumbnailUrl)) {
+      current.thumbnailUrl = result.thumbnailUrl;
+      current.thumbnailForLink = coverLink;
+      delete current.thumbnailTriedFor;
+    } else {
+      delete current.thumbnailUrl;
+      delete current.thumbnailForLink;
+      current.thumbnailTriedFor = coverLink;
+    }
+    applyLinkDetailsFields(current, result);
+
+    const title = cleanPreviewTitle(result.title);
+    const openForEditing = (entryBeingEdited && entryBeingEdited.id === entryId) ||
+      (currentDetailEntry && currentDetailEntry.id === entryId && detailEditForm.style.display !== 'none');
+    if (temporaryTitle && current.title === temporaryTitle && !openForEditing &&
+        isUsablePageTitle(title, lookupLink)) {
+      current.title = title;
+      if (currentDetailEntry && currentDetailEntry.id === entryId) {
+        detailTitle.textContent = title;
+      }
+    }
+
+    // Like thumbnails, no touchEntry(): the shelf order stays put.
+    saveToStorage();
+    syncEntryToSupabase(current);
+    refreshShownThumbnails(entryId);
+    if (currentDetailEntry && currentDetailEntry.id === entryId) {
+      updateDetailLinkDetails(current);
+    }
+    if (entryBeingEdited === null) {
+      renderList();
+    }
+  } catch (err) {
+    console.warn('Could not apply pasted link details:', err);
+  }
+}
+
 // Run this function whenever the button is clicked
 addButton.addEventListener('click', function () {
-  const title = titleInput.value;
   const type = typeInput.value;
   // Videos entries don't have an Author (the field is hidden for them
   // - see updateAuthorFieldVisibility() above), so we force it blank
@@ -9057,12 +9426,30 @@ addButton.addEventListener('click', function () {
   const volume = volumeInput.value;
   const page = pageInput.value;
   const episode = episodeInput.value;
-  const link = safeUrl(linkInput.value);
   const status = statusInput.value;
 
-  // Don't add empty entries
+  // The link saved is the Reading link (under More details) if one is
+  // there, otherwise the pasted link. A pending paste is read now, so
+  // pressing Add right after pasting doesn't lose it.
+  if (linkPasteTimer) {
+    handlePasteBoxChange();
+  }
+  const box = readPasteBox();
+  const link = safeUrl(linkInput.value) || box.saveLink;
+
+  // No title: a link is enough - it gets a temporary title that the
+  // lookup replaces later (same as Bulk Add). Neither: nothing to add,
+  // so open More details and put the cursor in Title.
+  let title = titleInput.value;
+  let temporaryTitle = '';
   if (title.trim() === '') {
-    return;
+    if (!link) {
+      moreDetails.open = true;
+      titleInput.focus();
+      return;
+    }
+    temporaryTitle = makeTemporaryTitle(link, type);
+    title = temporaryTitle;
   }
 
   // Store all pieces of info together as one entry. rating starts as
@@ -9073,18 +9460,14 @@ addButton.addEventListener('click', function () {
   // Every entry gets all four progress fields (chapter/volume/page/
   // episode) no matter which type was picked - only the field(s) that
   // match "type" were ever visible for typing into, so the other(s)
-  // just come through as whatever they started as: ''. See the "Type"
-  // section above for why every entry always having all four fields
-  // (instead of only the ones that apply) keeps the rest of the code
-  // simpler.
+  // just come through as whatever they started as: ''.
   //
   // newComicTags.slice() makes a *copy* of the tags built up so far,
-  // rather than handing over newComicTags itself. This matters: right
-  // after this entry is pushed, we reset newComicTags back to empty
-  // below so the form is ready for the next comic - if the entry were
-  // holding the exact same array (instead of a copy), emptying
-  // newComicTags would also empty the tags we just saved on this
-  // entry, since both names would be pointing at the one array.
+  // since newComicTags is emptied below for the next entry.
+  //
+  // Same shape as before this form had a paste box: the cover and
+  // MangaUpdates fields (thumbnailUrl, totalChapters, ...) are optional
+  // and only added once a lookup answers.
   const newEntry = {
     id: generateComicId(),
     title: title,
@@ -9117,9 +9500,20 @@ addButton.addEventListener('click', function () {
   // Redraw the list so the new entry shows up
   renderList();
 
-  // New Video with a link: look up its thumbnail in the background.
-  if (newEntry.type === 'Videos' && newEntry.link) {
-    scheduleThumbnailResolve(newEntry);
+  // Cover, details and (for a temporary title) the real title follow in
+  // the background. A pasted link that's being / been looked up is used
+  // as is - the queue shares the one request. Otherwise the saved link
+  // is looked up the normal way.
+  if (newEntry.link) {
+    if (pastedLookup && pastedLookupLink) {
+      applyPastedLookupToEntry(newEntry.id, newEntry.link, pastedLookupLink, pastedLookup, temporaryTitle);
+    } else {
+      scheduleThumbnailResolve(newEntry);
+      const lookupLink = getValidVideoLink(newEntry.link);
+      if (temporaryTitle && lookupLink) {
+        resolvePreviewTitleForEntry(newEntry.id, lookupLink, temporaryTitle);
+      }
+    }
   }
 
   // Clear the inputs so they're ready for the next entry
@@ -9131,6 +9525,7 @@ addButton.addEventListener('click', function () {
   episodeInput.value = '';
   linkInput.value = '';
   statusInput.value = 'Reading';
+  resetPasteBox();
 
   // Type stays on the type just used (remembered above), so the next
   // entry starts on it; this also re-syncs the pills and which
@@ -9213,10 +9608,12 @@ function parseBulkTitles(rawText) {
   return titles;
 }
 
-// --- Bulk Add: Videos (links) ---
-// Videos only - Manhwa/Other Comics keep using parseBulkTitles() above.
+// --- Bulk Add: links (any type) ---
+// Videos always read links. Manhwa / Other Comics read links too when the
+// paste has any link in it (see getBulkAddMode()); otherwise they keep
+// using parseBulkTitles() above.
 // Works through each blank-line-separated block a line at a time:
-//   - a line with an https link becomes ONE video. Text before the link
+//   - a line with an https link becomes ONE entry. Text before the link
 //     on that line ("My video - https://...") is its title; if there is
 //     none, text lines just above it in the same block are used instead
 //     ("My video" on one line, the link on the next).
@@ -9262,27 +9659,43 @@ function parseBulkVideoLinks(rawText) {
   return { videos: videos, noLinkLines: noLinkLines };
 }
 
-// "Video from example.com" - the site name, without "www.".
-function makeTemporaryVideoTitle(link) {
+// A temporary title for a link saved without one, replaced by the page's
+// real title once the lookup answers: "Video from example.com",
+// "Manhwa from example.com", "Comic from example.com" (site name without
+// "www."), or "YouTube video".
+function makeTemporaryTitle(link, type) {
   if (isYouTubeLink(link)) {
     return 'YouTube video';
   }
+  const noun = type === 'Videos' ? 'Video' : (type === 'Manhwa' ? 'Manhwa' : 'Comic');
   try {
-    return 'Video from ' + new URL(link).hostname.replace(/^www\./i, '');
+    return noun + ' from ' + new URL(link).hostname.replace(/^www\./i, '');
   } catch (err) {
-    return 'Video';
+    return noun;
   }
+}
+
+// How a Bulk Add paste will be read: 'links' (one link per line) or
+// 'titles' (blank line between each). Videos are always links; comics
+// are links as soon as the paste contains any link.
+function getBulkAddMode(type, rawText) {
+  if (type === 'Videos') {
+    return 'links';
+  }
+  return /https?:\/\//i.test(rawText) ? 'links' : 'titles';
 }
 
 function pluralize(count, word) {
   return count + ' ' + word + (count === 1 ? '' : 's');
 }
 
-// The Videos version of "Add All". Same entry shape, save, sync and
-// reset as the titles version below; only the parsing, duplicate rule
-// (same link, not same title) and finish message differ.
-function addBulkVideos(chosenStatus) {
+// The links version of "Add All" (any type). Same entry shape, save, sync
+// and reset as the titles version below; only the parsing, duplicate
+// rule (same link, not same title), 25-per-batch cap and finish message
+// differ.
+function addBulkLinks(chosenType, chosenStatus) {
   const parsed = parseBulkVideoLinks(bulkAddTextarea.value);
+  const itemWord = chosenType === 'Videos' ? 'video' : 'comic';
 
   if (parsed.videos.length === 0 && parsed.noLinkLines.length === 0) {
     alert('Paste at least one link before clicking "Add All".');
@@ -9320,11 +9733,11 @@ function addBulkVideos(chosenStatus) {
   const addedEntries = [];
   const temporaryTitles = [];
   toAdd.forEach(function (video) {
-    const temporaryTitle = video.title ? '' : makeTemporaryVideoTitle(video.link);
+    const temporaryTitle = video.title ? '' : makeTemporaryTitle(video.link, chosenType);
     const newEntry = {
       id: generateComicId(),
       title: video.title || temporaryTitle,
-      type: 'Videos',
+      type: chosenType,
       author: '',
       chapter: '',
       volume: '',
@@ -9346,7 +9759,7 @@ function addBulkVideos(chosenStatus) {
   });
 
   if (addedEntries.length > 0) {
-    saveLastEntryType('Videos');
+    saveLastEntryType(chosenType);
     // Saved and shown straight away (normal placeholder covers); the
     // thumbnails and any real titles follow in the background through
     // the polite queue.
@@ -9361,7 +9774,7 @@ function addBulkVideos(chosenStatus) {
     });
   }
 
-  let summaryMessage = 'Added ' + pluralize(addedEntries.length, 'video') + '.';
+  let summaryMessage = 'Read as one link per line.\n\nAdded ' + pluralize(addedEntries.length, itemWord) + '.';
   if (skippedDuplicates.length > 0) {
     summaryMessage += ' Skipped ' + pluralize(skippedDuplicates.length, 'duplicate') + '.';
   }
@@ -9386,7 +9799,26 @@ function addBulkVideos(chosenStatus) {
 // Sets the batch Type select + highlights the matching pill.
 // The textarea's placeholder is the only explanation of what to paste,
 // so Videos (links) gets its own; the comics one is whatever index.html has.
-const BULK_TITLES_PLACEHOLDER = bulkAddTextarea.placeholder;
+const BULK_TITLES_PLACEHOLDER = bulkAddTextarea.placeholder +
+  '\n\nOr paste links instead, one per line (up to ' + BULK_VIDEO_LIMIT +
+  ' at a time) - covers and titles fill in by themselves.';
+const bulkAddModeHint = document.getElementById('bulkAddModeHint');
+
+// Says how the paste will be read, as it's typed (see getBulkAddMode()).
+function updateBulkAddModeHint() {
+  const type = ENTRY_TYPES.includes(bulkAddTypeInput.value) ? bulkAddTypeInput.value : DEFAULT_ENTRY_TYPE;
+  const text = bulkAddTextarea.value;
+  if (getBulkAddMode(type, text) === 'links') {
+    bulkAddModeHint.textContent = 'Reading as: one link per line (up to ' + BULK_VIDEO_LIMIT +
+      '). Text before a link becomes its title.';
+  } else if (text.trim() !== '') {
+    bulkAddModeHint.textContent = 'Reading as: titles, one blank line between each.';
+  } else {
+    bulkAddModeHint.textContent = 'Paste titles (one blank line between each) or links (one per line).';
+  }
+}
+
+bulkAddTextarea.addEventListener('input', updateBulkAddModeHint);
 const BULK_VIDEOS_PLACEHOLDER = 'Paste video links here - one per line (up to ' +
   BULK_VIDEO_LIMIT + ' at a time). Put a title before a link to use it; ' +
   'otherwise the page\'s own title is filled in when it loads.\n\n' +
@@ -9402,6 +9834,7 @@ function applyBulkAddEntryType(type) {
   bulkAddTextarea.placeholder = bulkAddTypeInput.value === 'Videos'
     ? BULK_VIDEOS_PLACEHOLDER
     : BULK_TITLES_PLACEHOLDER;
+  updateBulkAddModeHint();
 }
 
 // Picking a type here is remembered as the last-used type (same
@@ -9446,6 +9879,7 @@ bulkAddButton.addEventListener('click', openBulkAddPanel);
 // the first place.
 function resetBulkAddPanel() {
   bulkAddTextarea.value = '';
+  updateBulkAddModeHint();
   bulkAddPanel.style.display = 'none';
   addEntrySheetOverlay.classList.remove('showing-bulk-add');
 }
@@ -9465,9 +9899,10 @@ bulkAddSubmitButton.addEventListener('click', function () {
   // One type for the whole batch (see #bulkAddTypeInput).
   const chosenType = ENTRY_TYPES.includes(bulkAddTypeInput.value) ? bulkAddTypeInput.value : DEFAULT_ENTRY_TYPE;
 
-  // Videos read links, not titles - see "Bulk Add: Videos" above.
-  if (chosenType === 'Videos') {
-    addBulkVideos(chosenStatus);
+  // Links (always for Videos; for comics when the paste has any link) -
+  // see "Bulk Add: links" above. Otherwise titles, as before.
+  if (getBulkAddMode(chosenType, bulkAddTextarea.value) === 'links') {
+    addBulkLinks(chosenType, chosenStatus);
     return;
   }
 
@@ -9567,8 +10002,8 @@ bulkAddSubmitButton.addEventListener('click', function () {
   // real line break - alert() displays it as a new line, same as
   // pressing Enter would.
   const itemWord = chosenType === 'Videos' ? 'video' : 'comic';
-  let summaryMessage = 'Added ' + addedTitles.length + ' ' + itemWord +
-    (addedTitles.length === 1 ? '.' : 's.');
+  let summaryMessage = 'Read as titles (one blank line between each).\n\nAdded ' +
+    addedTitles.length + ' ' + itemWord + (addedTitles.length === 1 ? '.' : 's.');
 
   if (skippedTitles.length > 0) {
     summaryMessage += '\n\nSkipped (already in your library):\n' +
@@ -9912,16 +10347,16 @@ openAddEntrySheetButton.addEventListener('click', function () {
 });
 
 // "Add my first title" (empty-library card): brings the Add Entry form
-// into view and puts the cursor in the title box. On phone widths the
+// into view and puts the cursor in the "Paste a link" box. On phone widths the
 // form lives in the bottom sheet, so open that (adding "sheet-open" has
 // no effect on wider screens - see above); on laptop/tablet the form is
 // already on the page, so just scroll up to it.
 libraryEmptyStateAddButton.addEventListener('click', function () {
   addEntrySheetOverlay.classList.add('sheet-open');
   if (!window.matchMedia('(max-width: 600px)').matches) {
-    titleInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    linkPasteInput.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
-  titleInput.focus({ preventScroll: true });
+  linkPasteInput.focus({ preventScroll: true });
 });
 
 // Closes the sheet completely and, via resetBulkAddPanel() (see the
@@ -11674,12 +12109,12 @@ let foregroundRefreshRunning = false;
 // it even if a minute hasn't passed yet.
 let foregroundRefreshOwed = false;
 
-// Same "updatedAt + coverVersion + thumbnailUrl" comparison for every
-// entry. thumbnailUrl is included because thumbnail lookups don't
-// change updatedAt (so the shelf order stays put).
+// Same "updatedAt + coverVersion + thumbnailUrl + totalChapters + title"
+// comparison for every entry. The last three are included because link
+// lookups don't change updatedAt (so the shelf order stays put).
 function getEntryRefreshKey(entry) {
   return (entry.updatedAt || 0) + '|' + (entry.coverVersion || 0) + '|' +
-    (entry.thumbnailUrl || '');
+    (entry.thumbnailUrl || '') + '|' + (entry.totalChapters || '') + '|' + (entry.title || '');
 }
 
 // One string describing every entry or list as it is right now. If it
