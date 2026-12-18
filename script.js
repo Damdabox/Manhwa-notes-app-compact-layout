@@ -2900,7 +2900,15 @@ function openImageDatabase() {
   }
 
   imageDatabasePromise = new Promise(function (resolve, reject) {
-    const openRequest = indexedDB.open(IMAGE_DB_NAME, IMAGE_DB_VERSION);
+    // indexedDB.open can throw (or indexedDB can be missing) when the
+    // browser blocks storage - e.g. some private windows.
+    let openRequest;
+    try {
+      openRequest = indexedDB.open(IMAGE_DB_NAME, IMAGE_DB_VERSION);
+    } catch (error) {
+      reject(imageStorageBlockedError(error));
+      return;
+    }
 
     // Fires the very first time this database is opened on this
     // device (or when IMAGE_DB_VERSION is bumped up later) - this is
@@ -2941,11 +2949,21 @@ function openImageDatabase() {
     };
 
     openRequest.onerror = function () {
-      reject(openRequest.error);
+      reject(imageStorageBlockedError(openRequest.error));
     };
   });
 
   return imageDatabasePromise;
+}
+
+// Marks a failure to open or write the on-device image database (as
+// opposed to a bad photo), so the cover picker can say storage is
+// blocked - this is what Safari private windows do.
+function imageStorageBlockedError(cause) {
+  const error = new Error('Could not use on-device image storage');
+  error.imageStorageBlocked = true;
+  error.cause = cause;
+  return error;
 }
 
 // Saves (or overwrites) an image Blob under one key, inside whichever
@@ -2962,10 +2980,22 @@ function openImageDatabase() {
 function saveImageToStore(storeName, key, imageBlob) {
   return openImageDatabase().then(function (db) {
     return new Promise(function (resolve, reject) {
-      const transaction = db.transaction(storeName, 'readwrite');
-      transaction.objectStore(storeName).put(imageBlob, key);
+      // A failed write is treated like a failed open: Safari private
+      // windows open the database fine but then fail every write, often
+      // with a null error. Only the first reject counts.
+      let transaction;
+      let putRequest;
+      try {
+        transaction = db.transaction(storeName, 'readwrite');
+        putRequest = transaction.objectStore(storeName).put(imageBlob, key);
+      } catch (error) {
+        reject(imageStorageBlockedError(error));
+        return;
+      }
+      putRequest.onerror = function () { reject(imageStorageBlockedError(putRequest.error)); };
       transaction.oncomplete = function () { resolve(); };
-      transaction.onerror = function () { reject(transaction.error); };
+      transaction.onerror = function () { reject(imageStorageBlockedError(transaction.error)); };
+      transaction.onabort = function () { reject(imageStorageBlockedError(transaction.error)); };
     });
   });
 }
@@ -7524,7 +7554,11 @@ coverImageInput.addEventListener('change', function () {
     })
     .catch(function (error) {
       console.error('Could not save cover image:', error);
-      alert('Sorry, that image could not be used. Please try a different photo.');
+      if (error && error.imageStorageBlocked) {
+        alert('Your browser is blocking image storage, which can happen in a private window. Try a normal window.');
+      } else {
+        alert('Sorry, that image could not be used. Please try a different photo.');
+      }
     })
     .finally(function () {
       // Clear the file input's value so picking the exact same file
@@ -9835,10 +9869,9 @@ function addBulkLinks(chosenType, chosenStatus) {
 // --- Bulk Add type (whole batch) ---
 // Sets the batch Type select + highlights the matching pill.
 // The textarea's placeholder is the only explanation of what to paste,
-// so Videos (links) gets its own; the comics one is whatever index.html has.
-const BULK_TITLES_PLACEHOLDER = bulkAddTextarea.placeholder +
-  '\n\nOr paste links instead, one per line (up to ' + BULK_VIDEO_LIMIT +
-  ' at a time) - covers and titles fill in by themselves.';
+// so Videos (links) gets its own; the comics one is whatever index.html
+// has (it already mentions links, one per line).
+const BULK_TITLES_PLACEHOLDER = bulkAddTextarea.placeholder;
 const bulkAddModeHint = document.getElementById('bulkAddModeHint');
 
 // Says how the paste will be read, as it's typed (see getBulkAddMode()).
@@ -9944,7 +9977,7 @@ bulkAddSubmitButton.addEventListener('click', function () {
   }
 
   if (titles.length === 0) {
-    alert('Paste at least one title before clicking "Add All".');
+    alert('Paste at least one title or link before clicking "Add All".');
     return;
   }
 

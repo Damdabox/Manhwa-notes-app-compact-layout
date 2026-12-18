@@ -246,7 +246,7 @@
     </details>
 
     <button id="addButton" type="button">Add Entry</button>
-    <button id="bulkAddButton" type="button" title="Add many titles at once">Bulk Add</button>
+    <button id="bulkAddButton" type="button" title="Add many titles or links at once">Bulk Add</button>
 
     <!-- Quick Notes: a completely separate feature from the Manhwa/Other
          Comics/Videos entries above - just a title + a block of
@@ -280,7 +280,7 @@
          "Add Entry sheet" section in script.js for both click
          handlers. -->
     <div class="add-entry-sheet-secondary-row">
-      <button type="button" id="sheetBulkAddLink" class="add-entry-sheet-secondary-link" title="Add many titles at once">Bulk add</button>
+      <button type="button" id="sheetBulkAddLink" class="add-entry-sheet-secondary-link" title="Add many titles or links at once">Bulk add</button>
       <button type="button" id="sheetQuickNoteLink" class="add-entry-sheet-secondary-link" title="Save a quick note or link without a full entry">Quick note</button>
     </div>
   </div>
@@ -351,7 +351,7 @@
       <button type="button" class="type-pill" data-type="Videos">Videos</button>
     </div>
 
-    <textarea id="bulkAddTextarea" class="bulk-add-textarea" rows="8" placeholder="Paste titles here - one blank line between each comic. If a title wraps onto a second line with no blank line after it, both lines get joined into one title.
+    <textarea id="bulkAddTextarea" class="bulk-add-textarea" rows="8" placeholder="Paste titles (a blank line between each) or links (one per line). Two lines with no blank line between them become one title.
 
 Example:
 Solo Leveling
@@ -581,7 +581,7 @@ The End"></textarea>
        failed load, or once any entry exists. -->
   <div id="libraryEmptyState" class="library-empty-state" hidden>
     <h2 class="library-empty-state-heading">Your library is empty</h2>
-    <p class="library-empty-state-text">Add your first title with the form above. Pick a type, enter a title, and tap Add Entry. You can add a link to wherever you read or watch it.</p>
+    <p class="library-empty-state-text">Add your first title with the form above. Pick a type, paste a link or type a title, and tap Add Entry.</p>
     <button id="libraryEmptyStateAddButton" type="button" class="library-empty-state-button">Add my first title</button>
   </div>
 

@@ -3687,6 +3687,25 @@ body.private-mode #manhwaList {
     position: relative;
   }
 
+  /* Type dropdown and "Paste a link" share one row: the dropdown stays
+     narrow on the left, the link box takes the rest. Same height so the
+     two line up. Phone widths keep the pills + full-width link box. */
+  .form #typeInput {
+    flex: 0 0 auto;
+    width: 150px;
+    height: 46px;
+    box-sizing: border-box;
+  }
+
+  .form .link-paste-box {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .form .link-paste-input {
+    height: 46px;
+  }
+
   .settings-gear-laptop {
     position: absolute;
     right: 0;
