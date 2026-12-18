@@ -8056,7 +8056,7 @@ function buildListComicCard(list, entry) {
       cover.appendChild(statusRibbon);
       if (entry.hasImage) {
         applyCoverImageToElement(cover, entry.id);
-      } else if (entry.type === 'Videos') {
+      } else if (canHaveLinkCover(entry)) {
         applyThumbnailToCoverElement(cover, entry);
       }
       cover.addEventListener('click', openEntry);
@@ -8636,8 +8636,9 @@ function renderList() {
     // Cover" placeholder. Nothing else changes for them.
     if (entry.hasImage) {
       applyCoverImageToElement(coverPlaceholder, entry.id);
-    } else if (entry.type === 'Videos') {
-      // No own cover: show the automatic video thumbnail, if any.
+    } else if (canHaveLinkCover(entry)) {
+      // No own cover: show the automatic link cover (Videos, Manhwa,
+      // Other Comics), if any.
       applyThumbnailToCoverElement(coverPlaceholder, entry);
     }
 
