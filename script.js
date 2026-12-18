@@ -4167,6 +4167,10 @@ const THUMBNAIL_MAX_ATTEMPTS = 4;
 const THUMBNAIL_MAX_RECORDS = 500;
 const THUMBNAIL_LOOKUPS_STORAGE_PREFIX = 'thumbnailLookups:';
 const THUMBNAIL_RETRY_LATER = Object.freeze({ thumbnailUrl: null, definitive: false });
+// A link pasted or typed into the paste box may skip a hold from a
+// temporary failure, but at most once per link in this window (stored
+// as "f" on that link's record, so it survives a reload).
+const THUMBNAIL_FORCED_RETRY_GAP_MS = 5 * 60 * 1000;
 
 // Same page, different spelling -> same key: no #fragment, lowercase
 // host, no trailing slash. '' if it isn't a usable http(s) URL.
@@ -4199,7 +4203,8 @@ function getThumbnailLookupHost(urlKey) {
 // --- STORAGE: failure/attempt records ---
 // One localStorage key per signed-in user ("thumbnailLookups:<user id>"):
 //   { urls: { <normalized url>: { a: attempts, t: last attempt time,
-//             n: next allowed time, r: reason, s: true if stopped } },
+//             n: next allowed time, r: reason, s: true if stopped,
+//             f: time of the last paste-box retry past this hold } },
 //     day: 'Sun Dec 06 2026', dayCount: requests made that day,
 //     stopUntil: time (ms) the server's daily limit lifts, or absent }
 // Successes aren't kept here (the entry itself saves the thumbnail).
@@ -4300,6 +4305,9 @@ function recordThumbnailLookupFailure(urlKey, reason, permanent) {
   const attempts = ((previous && Number(previous.a)) || 0) + 1;
   const now = Date.now();
   const record = { a: attempts, t: now, r: reason };
+  if (previous && Number(previous.f) > 0) {
+    record.f = Number(previous.f);
+  }
   if (permanent) {
     record.n = now + THUMBNAIL_PERMANENT_RETRY_MS;
   } else if (attempts >= THUMBNAIL_MAX_ATTEMPTS) {
@@ -4310,6 +4318,16 @@ function recordThumbnailLookupFailure(urlKey, reason, permanent) {
   }
   state.urls[urlKey] = record;
   saveThumbnailLookupState(state);
+}
+
+// Notes that the paste box just skipped this link's hold (see
+// THUMBNAIL_FORCED_RETRY_GAP_MS).
+function markForcedThumbnailRetry(urlKey) {
+  const state = loadThumbnailLookupState();
+  if (state.urls[urlKey] && typeof state.urls[urlKey] === 'object') {
+    state.urls[urlKey].f = Date.now();
+    saveThumbnailLookupState(state);
+  }
 }
 
 function forgetThumbnailLookupFailure(urlKey) {
@@ -4413,7 +4431,10 @@ let thumbnailQueueGeneration = 0;
 // Returns a promise for { thumbnailUrl, definitive, title?, chapterCount?, source? } - the same promise
 // for every caller asking about the same URL. Resolves with "retry
 // later" straight away if the URL is on hold or today's limit is used up.
-function queueThumbnailLookup(link) {
+// options.userInitiated (the paste box only): a hold from a temporary
+// failure doesn't block, once per link per THUMBNAIL_FORCED_RETRY_GAP_MS.
+// Every other limit below still applies.
+function queueThumbnailLookup(link, options) {
   const urlKey = normalizeThumbnailLookupUrl(link);
   // YouTube links are all asked at www.youtube.com (oEmbed), so they
   // share one host for spacing, youtu.be included.
@@ -4430,10 +4451,15 @@ function queueThumbnailLookup(link) {
   }
   const hold = getThumbnailLookupHold(urlKey);
   if (hold) {
-    // Another entry already learned this page has no thumbnail: same answer.
-    return Promise.resolve(isPermanentThumbnailReason(hold.r)
-      ? { thumbnailUrl: null, definitive: true }
-      : THUMBNAIL_RETRY_LATER);
+    const permanent = isPermanentThumbnailReason(hold.r);
+    const mayForce = !!(options && options.userInitiated) && !permanent &&
+      Date.now() - (Number(hold.f) || 0) >= THUMBNAIL_FORCED_RETRY_GAP_MS;
+    if (!mayForce) {
+      // Another entry already learned this page has no thumbnail: same answer.
+      return Promise.resolve(permanent
+        ? { thumbnailUrl: null, definitive: true }
+        : Object.assign({}, THUMBNAIL_RETRY_LATER, { reason: hold.r }));
+    }
   }
   if (isThumbnailDailyLimitReached()) {
     return Promise.resolve(THUMBNAIL_RETRY_LATER);
@@ -4442,6 +4468,11 @@ function queueThumbnailLookup(link) {
     // Server's daily limit used up: placeholder stays, tried again tomorrow.
     scheduleLinkPreviewResume();
     return Promise.resolve(THUMBNAIL_RETRY_LATER);
+  }
+
+  if (hold) {
+    // Past every limit above: this paste-box retry uses up the window.
+    markForcedThumbnailRetry(urlKey);
   }
 
   let resolveItem;
@@ -4573,7 +4604,7 @@ async function runThumbnailQueueItem(item) {
         thumbnailQueuePausedUntil = Date.now() + THUMBNAIL_QUEUE_PAUSE_MS;
         console.warn('link-preview: several errors in a row, pausing thumbnail lookups for 5 minutes');
       }
-      item.resolve(THUMBNAIL_RETRY_LATER);
+      item.resolve(Object.assign({}, THUMBNAIL_RETRY_LATER, { reason: outcome.reason }));
     } else {
       // 'skip' (offline / logged out): try again another time, no record.
       item.resolve(THUMBNAIL_RETRY_LATER);
@@ -9164,6 +9195,7 @@ const linkPreviewMessage = document.getElementById('linkPreviewMessage');
 const moreDetails = document.getElementById('moreDetails');
 
 const LINK_UNREADABLE_MESSAGE = "Couldn't read that link. Fill it in yourself.";
+const LINK_TIMED_OUT_MESSAGE = 'That link timed out. Try again, or fill it in yourself.';
 const LINK_PASTE_TYPING_DELAY_MS = 700;
 
 let pastedLookupLink = '';     // the https link being / been looked up ('' = none)
@@ -9310,7 +9342,8 @@ function handlePasteBoxChange() {
 
   const link = box.lookupLink;
   showLinkPreviewMessage('Looking up that link…');
-  const lookup = queueThumbnailLookup(link);
+  // Pasted/typed by the user: may retry past a temporary-failure hold.
+  const lookup = queueThumbnailLookup(link, { userInitiated: true });
   pastedLookup = lookup;
   lookup.then(function (result) {
     // A newer link was pasted (or the form was reset) meanwhile.
@@ -9320,6 +9353,9 @@ function handlePasteBoxChange() {
     if (isReadableLinkResult(result, link)) {
       showLinkPreview(result, link);
       fillTitleFromLookup(result, link);
+    } else if (result && !result.definitive && result.reason === 'timeout') {
+      showLinkPreviewMessage(LINK_TIMED_OUT_MESSAGE);
+      moreDetails.open = true;
     } else {
       showLinkUnreadable();
     }
