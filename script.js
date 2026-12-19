@@ -4449,9 +4449,10 @@ function uncountThumbnailRequestToday(dayStamp) {
 // logout, account switch and account deletion removes it too, plus an
 // in-memory copy for when storage isn't available. While a pause is on,
 // the sweep and the queue skip that host silently; only a paste-box
-// lookup may still make its one request.
+// lookup may still make its one request. Entries skipped during a pause
+// are picked up by the next sweep, at the next page load after the pause
+// ends.
 let thumbnailHostPauseMemory = { key: null, pauses: {} };
-const thumbnailHostResumeTimers = new Map(); // host -> { timer, until }
 
 // "WWW.RedGifs.com" -> "redgifs.com".
 function normalizeThumbnailPauseHost(host) {
@@ -4503,45 +4504,6 @@ function setThumbnailHostPause(host, reason) {
     state.hostPause[key] = until;
     saveThumbnailLookupState(state);
   }
-  scheduleThumbnailHostResume(key, until);
-}
-
-// One timer per paused host (never a loop): shortly after the pause ends,
-// sweep that host's Videos again so the entries skipped meanwhile get
-// their lookup. A random spread of up to 5 minutes keeps open tabs apart.
-function scheduleThumbnailHostResume(host, until) {
-  const existing = thumbnailHostResumeTimers.get(host);
-  if (existing && existing.until >= until) {
-    return;
-  }
-  if (existing) {
-    clearTimeout(existing.timer);
-  }
-  const delay = Math.max(0, until - Date.now()) + 60000 + Math.floor(Math.random() * 5 * 60000);
-  const timer = setTimeout(function () {
-    thumbnailHostResumeTimers.delete(host);
-    if (accountDeletionInProgress || !getThumbnailLookupStorageKey()) {
-      return;
-    }
-    const stillUntil = getActiveThumbnailHostPauses()[host];
-    if (stillUntil) {
-      // Made longer meanwhile (another tab): wait for that instead.
-      scheduleThumbnailHostResume(host, stillUntil);
-      return;
-    }
-    // Only once the first sweep has run; before that it covers this host.
-    if (thumbnailBackfillStarted) {
-      sweepVideoThumbnails(host);
-    }
-  }, delay);
-  thumbnailHostResumeTimers.set(host, { timer: timer, until: until });
-}
-
-function clearThumbnailHostResumeTimers() {
-  thumbnailHostResumeTimers.forEach(function (entry) {
-    clearTimeout(entry.timer);
-  });
-  thumbnailHostResumeTimers.clear();
 }
 
 // --- One-time retry for old RedGifs entries ---
@@ -4665,7 +4627,6 @@ function queueThumbnailLookup(link, options) {
     const pausedUntil = getActiveThumbnailHostPauses()[normalizeThumbnailPauseHost(host)];
     if (pausedUntil) {
       // Host pause: skipped silently (no request, no record, no message).
-      scheduleThumbnailHostResume(normalizeThumbnailPauseHost(host), pausedUntil);
       return Promise.resolve(Object.assign({}, THUMBNAIL_RETRY_LATER, { hostPaused: true }));
     }
   }
@@ -4718,8 +4679,8 @@ function dropWaitingThumbnailLookups() {
 }
 
 // Gives up on waiting lookups for a paused host (paste-box ones stay).
-// Silent: "retry later", no record; the host's resume timer picks the
-// entries up again once the pause ends.
+// Silent: "retry later", no record; the next sweep, at the next page
+// load after the pause ends, picks the entries up again.
 function dropThumbnailLookupsOnPausedHosts() {
   const pauses = getActiveThumbnailHostPauses();
   if (Object.keys(pauses).length === 0) {
@@ -4731,7 +4692,6 @@ function dropThumbnailLookupsOnPausedHosts() {
     if (!waiting.userInitiated && !isYouTubeLink(waiting.link) && pauses[host]) {
       thumbnailQueue.splice(i, 1);
       thumbnailQueueByKey.delete(waiting.urlKey);
-      scheduleThumbnailHostResume(host, pauses[host]);
       waiting.resolve(Object.assign({}, THUMBNAIL_RETRY_LATER, { hostPaused: true }));
     }
   }
@@ -4827,8 +4787,8 @@ async function runThumbnailQueueItem(item) {
       // The function won't look up this website right now: pause the
       // host and drop this item. Gently: no failure record, no error
       // count, no device-limit count, no "no thumbnail" mark (the answer
-      // isn't definitive), not put back in line. The host's resume timer
-      // brings it back once the pause ends.
+      // isn't definitive), not put back in line. The next sweep, at the
+      // next page load after the pause ends, brings it back.
       setThumbnailHostPause(item.host, outcome.reason);
       uncountThumbnailRequestToday(countedDay);
       item.resolve(Object.assign({}, THUMBNAIL_RETRY_LATER, { reason: outcome.reason, hostPaused: true }));
@@ -4901,7 +4861,6 @@ function resetThumbnailQueue() {
   // Host pauses belong to the user (their stored copy goes with
   // removeThumbnailLookupStorage()); forget the in-memory one too.
   thumbnailHostPauseMemory = { key: null, pauses: {} };
-  clearThumbnailHostResumeTimers();
   redgifsRetryUrlKeys.clear();
 }
 
@@ -5127,13 +5086,13 @@ async function resolvePreviewTitleForEntry(entryId, link, temporaryTitle) {
 // go through the polite queue, which does the spacing, the limits and
 // skips links still waiting out a failure backoff. Skipped entirely if
 // offline, logged out, or there are queued writes that haven't synced yet.
-// Links on a paused host are skipped silently. Old RedGifs entries get
-// their one-time retry here (see redgifsRetryUrlKeys).
+// Links on a paused host are skipped silently; the next sweep, at the
+// next page load after the pause ends, picks them up. Old RedGifs
+// entries get their one-time retry here (see redgifsRetryUrlKeys).
 let thumbnailBackfillStarted = false;
 
 // Hands every Video still missing a cover to resolveThumbnailForEntry().
-// onlyHost: just the links on that host (when its pause has ended).
-function sweepVideoThumbnails(onlyHost) {
+function sweepVideoThumbnails() {
   const lookupState = loadThumbnailLookupState();
   const pauses = getActiveThumbnailHostPauses();
   manhwaEntries.forEach(function (entry) {
@@ -5146,12 +5105,9 @@ function sweepVideoThumbnails(onlyHost) {
     }
     const urlKey = normalizeThumbnailLookupUrl(link);
     const host = normalizeThumbnailPauseHost(getThumbnailLookupHost(urlKey));
-    if (onlyHost && host !== onlyHost) {
-      return;
-    }
     if (host && pauses[host] && !isYouTubeLink(link)) {
-      // Host pause: skip silently; its resume timer sweeps it later.
-      scheduleThumbnailHostResume(host, pauses[host]);
+      // Host pause: skip silently; the next sweep, at the next page
+      // load after the pause ends, picks it up.
       return;
     }
     let retry = false;
@@ -5190,7 +5146,7 @@ async function backfillVideoThumbnails() {
     }
     thumbnailBackfillStarted = true;
 
-    sweepVideoThumbnails('');
+    sweepVideoThumbnails();
   } catch (err) {
     console.warn('Thumbnail backfill failed:', err);
   }
