@@ -1,11 +1,14 @@
 /**
  * link-preview-v2 — Supabase Edge Function (Deno)
  *
- * A copy of link-preview (which stays unchanged) with two additions:
+ * A copy of link-preview (which stays unchanged) with three additions:
  *   1. mangaupdates.com/series/<code>/... links are answered from the MangaUpdates API
- *      (title, cover, chapter count). On any failure it falls back to the normal page preview.
+ *      (title, cover, chapter count). If MangaUpdates answers 429 or 503 the result is
+ *      fetch_failed; on any other failure it falls back to the normal page preview.
  *   2. Page titles from other sites have a trailing site name trimmed
  *      ("Tower of God | WEBTOON" -> "Tower of God"); see trimSiteName().
+ *   3. redgifs.com/watch|ifr|i/<id> links get their poster image from the RedGifs API
+ *      (thumbnail only), behind the REDGIFS_ENABLED switch. Never falls back to the page.
  *
  * POST { "url": string }  ->  {
  *   "thumbnailUrl": string|null, "title": string|null, "reason": string|null,
@@ -13,7 +16,10 @@
  *   "source": "mangaupdates" | null         // "mangaupdates" when its API answered
  * }
  * reason: blocked_url | fetch_failed | timeout | not_html | no_image
- *         | daily_limit | unavailable | null (success)
+ *         | daily_limit | unavailable | paused | host_unavailable | null (success)
+ *   paused           - RedGifs link while REDGIFS_ENABLED is off (nothing fetched, not counted)
+ *   host_unavailable - RedGifs link, but the RedGifs API failed (token, 401/403 after one
+ *                      retry, 429, 5xx, other non-200, 3xx, timeout, bad JSON or shape)
  *
  * MangaUpdates:
  *   - The short code in the link is base 36 for the numeric series id
@@ -21,13 +27,31 @@
  *     (no key), with a descriptive User-Agent. 3 second limit, inside the 6 second total.
  *   - chapterCount: the first "N Chapters" in the free-text `status` field; if missing,
  *     `latest_chapter` when it is above 0 — unless `status` only lists volumes, then null.
+ *   - 429 / 503: reason fetch_failed, and the mangaupdates.com page is NOT fetched (no second
+ *     request to their site). A Retry-After value is logged (seconds) and otherwise ignored:
+ *     the function keeps no state between requests.
  *   - The daily limit counts the request once, whether MangaUpdates or the fallback answers.
+ *
+ * RedGifs:
+ *   - Only host redgifs.com / www.redgifs.com with path /watch/<id>, /ifr/<id> or /i/<id>
+ *     (id: 3-64 letters/digits, lowercased for the API). Other redgifs.com paths get the
+ *     normal page preview.
+ *   - Switch: Deno.env.get("REDGIFS_ENABLED"); only "on" (trimmed, any case) enables it.
+ *     When off -> 200 reason "paused", checked BEFORE the daily limit, so nothing is counted
+ *     and nothing is fetched.
+ *   - GET https://api.redgifs.com/v2/auth/temporary for a token (cached in memory for up to
+ *     30 minutes), then GET https://api.redgifs.com/v2/gifs/<id> with that token. On 401/403
+ *     the token is dropped and the whole sequence is retried once. No other retries.
+ *   - Poster: gif.urls.poster, else gif.urls.thumbnail; must be https on redgifs.com or a
+ *     subdomain. 404/410 or no usable poster -> no_image. Title and chapterCount are null.
+ *   - Each request: DNS check, no redirects, 3 second limit inside the 6 second total,
+ *     at most 256 KB of JSON read.
  *
  * Auth:
  *   - verify_jwt stays ON (platform default): the gateway rejects requests without a valid JWT/key.
  *   - Inside the function, verifyAuth({ auth: 'user' }) from @supabase/server re-verifies the
  *     caller's JWT and we additionally require role === "authenticated" (so the anon key alone
- *     is not enough). No service/secret key, no custom secrets.
+ *     is not enough). No service/secret key. Exactly one custom setting: REDGIFS_ENABLED.
  *
  * Daily limit (per user, per UTC day):
  *   - Before any page is fetched, the function calls the SQL function
@@ -37,7 +61,8 @@
  *     database access. The SQL function is SECURITY DEFINER, reads the caller from auth.uid(),
  *     and atomically increments today's count while it is below the limit.
  *   - The count goes up BEFORE the fetch, so failed and slow lookups count too. Requests
- *     rejected earlier (unauthorized, bad_input, blocked_url by URL rules) are not counted.
+ *     rejected earlier (unauthorized, bad_input, blocked_url by URL rules, paused) are not
+ *     counted.
  *   - Over the limit -> 200 { thumbnailUrl: null, title: null, reason: "daily_limit" }.
  *   - Count could not be updated (database error / timeout) -> fail closed:
  *     200 { thumbnailUrl: null, title: null, reason: "unavailable" }, nothing is fetched.
@@ -57,7 +82,10 @@
  * Logging:
  *   - Logs the outcome string only (e.g. ok, blocked_url, timeout, no_image, unauthorized,
  *     daily_limit, unavailable). v2 adds ":mangaupdates" when the MangaUpdates API answered
- *     and ":mu_fallback" when it failed and the page preview was used.
+ *     and ":mu_fallback" when it failed and the page preview was used; ":mu_backoff" for a
+ *     MangaUpdates 429/503 (plus one line with the status and Retry-After seconds).
+ *     RedGifs lines carry "redgifs" and only a status code or a fixed failure kind
+ *     (e.g. "host_unavailable:redgifs:http_429", "paused:redgifs"); never tokens.
  *     fetch_failed may carry a short internal detail from a fixed set, e.g.
  *     "fetch_failed:http_403" or "fetch_failed:too_many_redirects". The detail is logged only,
  *     never returned to the caller. No hostnames, URLs, queries or user info are ever logged.
@@ -89,10 +117,20 @@ const USER_AGENT = "LinkPreviewBot/1.0";
 const MANGAUPDATES_API_BASE = "https://api.mangaupdates.com/v1/series/";
 const MANGAUPDATES_HOSTS: readonly string[] = ["mangaupdates.com", "www.mangaupdates.com"];
 const MANGAUPDATES_TIMEOUT_MS = 3000;
-const MANGAUPDATES_USER_AGENT = "DamdaLinkPreview/2.0 (+https://getdamda.com)";
+const MANGAUPDATES_USER_AGENT = "DamdaLinkPreview/2.0 (+https://getdamda.com; hello@getdamda.com)";
 // Series JSON includes descriptions and recommendations; anything bigger is not read.
 const MAX_JSON_BYTES = 1024 * 1024;
 const MAX_CHAPTER_COUNT = 100000;
+
+// RedGifs API (temporary token, no account). Off unless REDGIFS_ENABLED is "on".
+const REDGIFS_HOSTS: readonly string[] = ["redgifs.com", "www.redgifs.com"];
+const REDGIFS_TOKEN_URL = "https://api.redgifs.com/v2/auth/temporary";
+const REDGIFS_GIF_API_BASE = "https://api.redgifs.com/v2/gifs/";
+const REDGIFS_TIMEOUT_MS = 3000;
+const REDGIFS_TOKEN_MAX_AGE_MS = 30 * 60 * 1000;
+const MAX_REDGIFS_JSON_BYTES = 256 * 1024;
+const MAX_REDGIFS_TOKEN_LENGTH = 4096;
+const REDGIFS_USER_AGENT = "DamdaLinkPreview/2.0 (+https://getdamda.com; hello@getdamda.com)";
 
 // Lookups allowed per user per UTC day. Change this one number to change the limit.
 const DAILY_LOOKUP_LIMIT = 300;
@@ -131,7 +169,9 @@ type Reason =
   | "not_html"
   | "no_image"
   | "daily_limit"
-  | "unavailable";
+  | "unavailable"
+  | "paused"
+  | "host_unavailable";
 
 interface PreviewResult {
   thumbnailUrl: string | null;
@@ -790,8 +830,8 @@ function mangaUpdatesSeriesId(target: URL): number | null {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-/** Reads a JSON body of at most MAX_JSON_BYTES. Throws on anything else. */
-async function readJson(res: Response): Promise<unknown> {
+/** Reads a JSON body of at most maxBytes. Throws on anything else. */
+async function readJson(res: Response, maxBytes = MAX_JSON_BYTES): Promise<unknown> {
   const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
   if (!contentType.includes("json") || !res.body) throw new Error("not_json");
   const reader = res.body.getReader();
@@ -802,7 +842,7 @@ async function readJson(res: Response): Promise<unknown> {
       const { done, value } = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > MAX_JSON_BYTES) throw new Error("too_large");
+      if (bytes > maxBytes) throw new Error("too_large");
       chunks.push(value);
     }
   } finally {
@@ -844,9 +884,23 @@ function mangaUpdatesChapterCount(status: unknown, latestChapter: unknown): numb
 }
 
 /**
+ * Retry-After as whole seconds from now (it may be seconds or an HTTP date), or null.
+ * Used for logging only.
+ */
+function retryAfterSeconds(value: string | null): number | null {
+  if (value === null) return null;
+  const v = value.trim();
+  if (/^\d{1,10}$/.test(v)) return parseInt(v, 10);
+  const when = Date.parse(v);
+  return Number.isFinite(when) ? Math.max(0, Math.ceil((when - Date.now()) / 1000)) : null;
+}
+
+/**
  * One request to the MangaUpdates API, limited to MANGAUPDATES_TIMEOUT_MS and to the
- * overall signal. Returns a result with source "mangaupdates", or null on any failure
- * (the caller then falls back to the normal page preview). Never throws.
+ * overall signal. Returns a result with source "mangaupdates"; for a 429 or 503 a
+ * fetch_failed result with source null (no page fallback, so their site isn't asked
+ * twice); or null on any other failure (the caller then falls back to the normal page
+ * preview). Never throws.
  */
 async function buildMangaUpdatesPreview(
   seriesId: number,
@@ -867,6 +921,21 @@ async function buildMangaUpdatesPreview(
         "User-Agent": MANGAUPDATES_USER_AGENT,
       },
     });
+    if (res.status === 429 || res.status === 503) {
+      const retryAfter = retryAfterSeconds(res.headers.get("retry-after"));
+      await discardBody(res);
+      try {
+        console.log(JSON.stringify({
+          fn: "link-preview-v2",
+          outcome: "mu_backoff",
+          status: res.status,
+          retry_after_s: retryAfter,
+        }));
+      } catch {
+        // ignore logging failures
+      }
+      return result("fetch_failed");
+    }
     if (res.status !== 200) {
       await discardBody(res);
       return null;
@@ -908,6 +977,176 @@ async function buildMangaUpdatesPreview(
   }
 }
 
+// ---- RedGifs ---------------------------------------------------------------
+
+/** True only when REDGIFS_ENABLED is "on" (trimmed, any case). Unset or anything else: off. */
+function redgifsEnabled(): boolean {
+  try {
+    return (Deno.env.get("REDGIFS_ENABLED") ?? "").trim().toLowerCase() === "on";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Lowercased gif id for a redgifs.com/watch|ifr|i/<id> link (one optional trailing
+ * slash allowed), or null. Any other redgifs.com path is not handled here.
+ */
+function redgifsGifId(target: URL): string | null {
+  const host = target.hostname.toLowerCase().replace(/\.$/, "");
+  if (!REDGIFS_HOSTS.includes(host)) return null;
+  const m = /^\/(?:watch|ifr|i)\/([A-Za-z0-9]{3,64})\/?$/.exec(target.pathname);
+  return m ? m[1].toLowerCase() : null;
+}
+
+/** Module-level token cache; one per running function instance. */
+let redgifsTokenCache: { token: string; fetchedAt: number } | null = null;
+
+/** A RedGifs failure. `kind` is from a fixed set or "http_<status>"; logged only. */
+class RedgifsFailure extends Error {
+  constructor(public kind: string) {
+    super(kind);
+  }
+}
+
+/**
+ * One GET to the RedGifs API: DNS check, no redirects, REDGIFS_TIMEOUT_MS inside the
+ * overall signal. Returns the status, and the parsed JSON body for a 200 (else null).
+ * Throws on network errors, timeouts, non-JSON or oversized bodies.
+ */
+async function redgifsGet(
+  url: string,
+  token: string | null,
+  signal: AbortSignal,
+): Promise<{ status: number; body: unknown }> {
+  const reqSignal = AbortSignal.any([signal, AbortSignal.timeout(REDGIFS_TIMEOUT_MS)]);
+  await assertPublicHost(new URL(url).hostname, reqSignal);
+  const headers: Record<string, string> = {
+    "Accept": "application/json",
+    "User-Agent": REDGIFS_USER_AGENT,
+  };
+  if (token !== null) headers["Authorization"] = `Bearer ${token}`;
+  const res = await fetch(url, {
+    method: "GET",
+    redirect: "manual",
+    signal: reqSignal,
+    credentials: "omit",
+    headers,
+  });
+  if (res.status !== 200) {
+    await discardBody(res);
+    return { status: res.status, body: null };
+  }
+  return { status: 200, body: await readJson(res, MAX_REDGIFS_JSON_BYTES) };
+}
+
+/** A cached token younger than 30 minutes, or a new temporary one. Throws RedgifsFailure. */
+async function getRedgifsToken(signal: AbortSignal): Promise<string> {
+  const cached = redgifsTokenCache;
+  if (cached && Date.now() - cached.fetchedAt < REDGIFS_TOKEN_MAX_AGE_MS) return cached.token;
+  redgifsTokenCache = null;
+
+  const { status, body } = await redgifsGet(REDGIFS_TOKEN_URL, null, signal);
+  if (status !== 200) throw new RedgifsFailure(`token_http_${status}`);
+  const token = body && typeof body === "object" ? (body as { token?: unknown }).token : undefined;
+  if (typeof token !== "string" || token.length === 0 || token.length > MAX_REDGIFS_TOKEN_LENGTH) {
+    throw new RedgifsFailure("token_bad_shape");
+  }
+  redgifsTokenCache = { token, fetchedAt: Date.now() };
+  return token;
+}
+
+/** https on redgifs.com or a subdomain, and passes normalizeImageUrl; else null. */
+function redgifsImageUrl(candidate: unknown): string | null {
+  if (typeof candidate !== "string" || candidate.length === 0) return null;
+  let url: URL;
+  try {
+    url = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:") return null;
+  const host = url.hostname.toLowerCase().replace(/\.$/, "");
+  if (host !== "redgifs.com" && !host.endsWith(".redgifs.com")) return null;
+  return normalizeImageUrl(candidate, url);
+}
+
+/**
+ * Poster from a gif response: { gif: { urls: { poster, thumbnail } } } or the gif object
+ * itself at the top level. Throws RedgifsFailure("bad_shape") when no gif object can be
+ * found at all; returns null when the gif has no usable poster or thumbnail.
+ */
+function redgifsPosterFromBody(body: unknown): string | null {
+  const isObject = (v: unknown): v is Record<string, unknown> =>
+    typeof v === "object" && v !== null && !Array.isArray(v);
+  if (!isObject(body)) throw new RedgifsFailure("bad_shape");
+  let gif: Record<string, unknown>;
+  if (isObject(body.gif)) gif = body.gif;
+  else if ("urls" in body || "id" in body) gif = body;
+  else throw new RedgifsFailure("bad_shape");
+
+  const urls = gif.urls;
+  if (!isObject(urls)) return null;
+  return redgifsImageUrl(urls.poster) ?? redgifsImageUrl(urls.thumbnail);
+}
+
+/** Token + gif lookup once. Returns the gif response status and body. */
+async function redgifsLookupOnce(
+  gifId: string,
+  signal: AbortSignal,
+): Promise<{ status: number; body: unknown }> {
+  const token = await getRedgifsToken(signal);
+  return await redgifsGet(REDGIFS_GIF_API_BASE + encodeURIComponent(gifId), token, signal);
+}
+
+/**
+ * Poster image for one RedGifs gif. Never falls back to the page preview and never
+ * throws. On 401/403 the cached token is dropped and the sequence is retried once.
+ */
+async function buildRedgifsPreview(
+  gifId: string,
+  signal: AbortSignal,
+): Promise<{ preview: PreviewResult; detail: string }> {
+  const unavailable = (kind: string) => ({
+    preview: result("host_unavailable"),
+    detail: `redgifs:${kind}`,
+  });
+  try {
+    let gif = await redgifsLookupOnce(gifId, signal);
+    if (gif.status === 401 || gif.status === 403) {
+      redgifsTokenCache = null;
+      gif = await redgifsLookupOnce(gifId, signal); // the one retry
+      if (gif.status === 401 || gif.status === 403) {
+        redgifsTokenCache = null;
+        return unavailable(`http_${gif.status}_after_retry`);
+      }
+    }
+    if (gif.status === 404 || gif.status === 410) {
+      return { preview: result("no_image"), detail: `redgifs:http_${gif.status}` };
+    }
+    if (gif.status !== 200) return unavailable(`http_${gif.status}`);
+
+    const poster = redgifsPosterFromBody(gif.body);
+    if (!poster) return { preview: result("no_image"), detail: "redgifs:no_poster" };
+    return { preview: result(null, poster, null), detail: "redgifs:http_200" };
+  } catch (err) {
+    if (err instanceof RedgifsFailure) return unavailable(err.kind);
+    if (err instanceof PreviewError) {
+      // From assertPublicHost: timeout, or a non-public / unresolvable address.
+      return unavailable(err.reason === "timeout" ? "timeout" : "dns");
+    }
+    if (err instanceof SyntaxError) return unavailable("bad_json");
+    if (err instanceof Error && (err.message === "not_json" || err.message === "too_large")) {
+      return unavailable(err.message);
+    }
+    const name = err instanceof Error ? err.name : "";
+    if (signal.aborted || name === "TimeoutError" || name === "AbortError") {
+      return unavailable("timeout");
+    }
+    return unavailable("network");
+  }
+}
+
 // ---- Main flow -------------------------------------------------------------
 
 /**
@@ -919,11 +1158,15 @@ async function buildPreview(
 ): Promise<{ preview: PreviewResult; detail: string | null }> {
   const signal = AbortSignal.timeout(TOTAL_TIMEOUT_MS);
 
+  // RedGifs: API only, never the page preview. The switch was checked in handler().
+  const gifId = redgifsGifId(target);
+  if (gifId !== null) return await buildRedgifsPreview(gifId, signal);
+
   const seriesId = mangaUpdatesSeriesId(target);
   let fellBack = false;
   if (seriesId !== null) {
     const mu = await buildMangaUpdatesPreview(seriesId, signal);
-    if (mu) return { preview: mu, detail: "mangaupdates" };
+    if (mu) return { preview: mu, detail: mu.source === "mangaupdates" ? "mangaupdates" : "mu_backoff" };
     fellBack = true;
   }
 
@@ -998,6 +1241,13 @@ async function handler(req: Request): Promise<Response> {
   if (!target) {
     logOutcome("blocked_url");
     return json(req, result("blocked_url"), 400);
+  }
+
+  // RedGifs switch: checked BEFORE the daily limit, so a paused lookup fetches nothing
+  // and doesn't use up the user's daily lookups.
+  if (redgifsGifId(target) !== null && !redgifsEnabled()) {
+    logOutcome("paused:redgifs");
+    return json(req, result("paused"), 200);
   }
 
   // Daily limit: count this lookup BEFORE fetching anything. Over the limit or no count

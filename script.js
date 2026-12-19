@@ -4086,6 +4086,10 @@ function readLinkDetails(data) {
 //   'unavailable' - the function couldn't check the daily limit (reason
 //                   "unavailable"): not this link's fault, pause and retry later
 //   'skip'        - offline / not logged in: not this link's fault
+//   'host_paused' - the function won't look up this website right now
+//                   (reason "paused": its switch is off, or
+//                   "host_unavailable": the site refused us or changed its
+//                   format). Not this link's fault: pause that host only.
 async function fetchThumbnailViaFunction(link) {
   if (!navigator.onLine || !(await isLoggedInForThumbnails())) {
     return { thumbnailUrl: null, failure: 'skip', reason: null };
@@ -4144,6 +4148,9 @@ async function fetchThumbnailViaFunction(link) {
     if (reason === 'daily_limit' || reason === 'unavailable') {
       return { thumbnailUrl: null, failure: reason, reason: reason };
     }
+    if (reason === 'paused' || reason === 'host_unavailable') {
+      return { thumbnailUrl: null, failure: 'host_paused', reason: reason };
+    }
     if (reason === 'no_image' || reason === 'not_html' || reason === 'blocked_url') {
       return { thumbnailUrl: null, failure: 'permanent', reason: reason, title: title,
         chapterCount: details.chapterCount, source: details.source };
@@ -4201,6 +4208,13 @@ const THUMBNAIL_RETRY_LATER = Object.freeze({ thumbnailUrl: null, definitive: fa
 // temporary failure, but at most once per link in this window (stored
 // as "f" on that link's record, so it survives a reload).
 const THUMBNAIL_FORCED_RETRY_GAP_MS = 5 * 60 * 1000;
+// How long one website is left alone after the function says it won't
+// look it up right now (see setThumbnailHostPause()).
+const THUMBNAIL_HOST_PAUSE_MS = Object.freeze({
+  paused: THUMBNAIL_HOUR_MS,
+  host_unavailable: 6 * THUMBNAIL_HOUR_MS
+});
+const REDGIFS_HOST = 'redgifs.com';
 
 // Same page, different spelling -> same key: no #fragment, lowercase
 // host, no trailing slash. '' if it isn't a usable http(s) URL.
@@ -4236,7 +4250,9 @@ function getThumbnailLookupHost(urlKey) {
 //             n: next allowed time, r: reason, s: true if stopped,
 //             f: time of the last paste-box retry past this hold } },
 //     day: 'Sun Dec 06 2026', dayCount: requests made that day,
-//     stopUntil: time (ms) the server's daily limit lifts, or absent }
+//     stopUntil: time (ms) the server's daily limit lifts, or absent,
+//     hostPause: { <host without www.>: time (ms) the host pause ends },
+//     redgifsRetryDone: true once old RedGifs entries got their one retry }
 // Successes aren't kept here (the entry itself saves the thumbnail).
 // Every read/write is wrapped in try/catch: no storage = no memory,
 // never an error. Removed on logout, account switch and account
@@ -4246,7 +4262,7 @@ function getThumbnailLookupStorageKey() {
 }
 
 function loadThumbnailLookupState() {
-  const state = { urls: {}, day: '', dayCount: 0 };
+  const state = { urls: {}, day: '', dayCount: 0, hostPause: {} };
   const key = getThumbnailLookupStorageKey();
   if (!key) {
     return state;
@@ -4263,6 +4279,17 @@ function loadThumbnailLookupState() {
       state.dayCount = Number(parsed.dayCount) || 0;
       if (Number(parsed.stopUntil) > 0) {
         state.stopUntil = Number(parsed.stopUntil);
+      }
+      if (parsed.hostPause && typeof parsed.hostPause === 'object' && !Array.isArray(parsed.hostPause)) {
+        Object.keys(parsed.hostPause).forEach(function (host) {
+          const until = Number(parsed.hostPause[host]);
+          if (until > 0) {
+            state.hostPause[host] = until;
+          }
+        });
+      }
+      if (parsed.redgifsRetryDone === true) {
+        state.redgifsRetryDone = true;
       }
     }
   } catch (err) {
@@ -4286,8 +4313,22 @@ function saveThumbnailLookupState(state) {
       delete state.urls[k];
     });
   }
+  // Host pauses that have ended aren't kept.
+  const toSave = Object.assign({}, state);
+  const now = Date.now();
+  const hostPause = {};
+  Object.keys(state.hostPause || {}).forEach(function (host) {
+    if (Number(state.hostPause[host]) > now) {
+      hostPause[host] = Number(state.hostPause[host]);
+    }
+  });
+  if (Object.keys(hostPause).length > 0) {
+    toSave.hostPause = hostPause;
+  } else {
+    delete toSave.hostPause;
+  }
   try {
-    localStorage.setItem(key, JSON.stringify(state));
+    localStorage.setItem(key, JSON.stringify(toSave));
   } catch (err) {
     // Storage full/unavailable: just not remembered.
   }
@@ -4388,6 +4429,141 @@ function countThumbnailRequestToday() {
   saveThumbnailLookupState(state);
 }
 
+// Takes back one request counted by countThumbnailRequestToday() on
+// dayStamp (a host pause answer doesn't count toward the device limit).
+function uncountThumbnailRequestToday(dayStamp) {
+  const state = loadThumbnailLookupState();
+  if (state.day === dayStamp && state.dayCount > 0) {
+    state.dayCount--;
+    saveThumbnailLookupState(state);
+  }
+}
+
+// --- Host pause (link-preview reasons "paused" / "host_unavailable") ---
+// The function won't look up one website right now (today only RedGifs).
+// That's never the link's fault: no failure record, no error count, no
+// "no thumbnail" mark, no device-limit count. Instead the whole host is
+// left alone for a while - 1 hour for "paused", 6 hours for
+// "host_unavailable"; a longer pause is never shortened. Kept per user in
+// the thumbnailLookups:<user id> record (hostPause), so the cleanup on
+// logout, account switch and account deletion removes it too, plus an
+// in-memory copy for when storage isn't available. While a pause is on,
+// the sweep and the queue skip that host silently; only a paste-box
+// lookup may still make its one request.
+let thumbnailHostPauseMemory = { key: null, pauses: {} };
+const thumbnailHostResumeTimers = new Map(); // host -> { timer, until }
+
+// "WWW.RedGifs.com" -> "redgifs.com".
+function normalizeThumbnailPauseHost(host) {
+  return typeof host === 'string' ? host.toLowerCase().replace(/\.$/, '').replace(/^www\./, '') : '';
+}
+
+// The in-memory copy, for the signed-in user only.
+function getThumbnailHostPauseMemory() {
+  const key = getThumbnailLookupStorageKey();
+  if (thumbnailHostPauseMemory.key !== key) {
+    thumbnailHostPauseMemory = { key: key, pauses: {} };
+  }
+  return thumbnailHostPauseMemory.pauses;
+}
+
+// { <host>: until } for every pause still running (stored or in memory).
+function getActiveThumbnailHostPauses() {
+  const now = Date.now();
+  const active = {};
+  [loadThumbnailLookupState().hostPause, getThumbnailHostPauseMemory()].forEach(function (source) {
+    Object.keys(source).forEach(function (host) {
+      const until = Number(source[host]) || 0;
+      if (until > now && until > (active[host] || 0)) {
+        active[host] = until;
+      }
+    });
+  });
+  return active;
+}
+
+function isThumbnailHostPaused(host) {
+  const key = normalizeThumbnailPauseHost(host);
+  return !!key && !!getActiveThumbnailHostPauses()[key];
+}
+
+// reason: "paused" (1 hour) or "host_unavailable" (6 hours).
+function setThumbnailHostPause(host, reason) {
+  const key = normalizeThumbnailPauseHost(host);
+  const length = THUMBNAIL_HOST_PAUSE_MS[reason] || 0;
+  if (!key || !length) {
+    return;
+  }
+  const memory = getThumbnailHostPauseMemory();
+  const state = loadThumbnailLookupState();
+  const stored = Number(state.hostPause[key]) || 0;
+  const until = Math.max(Date.now() + length, Number(memory[key]) || 0, stored);
+  memory[key] = until;
+  if (until !== stored) {
+    state.hostPause[key] = until;
+    saveThumbnailLookupState(state);
+  }
+  scheduleThumbnailHostResume(key, until);
+}
+
+// One timer per paused host (never a loop): shortly after the pause ends,
+// sweep that host's Videos again so the entries skipped meanwhile get
+// their lookup. A random spread of up to 5 minutes keeps open tabs apart.
+function scheduleThumbnailHostResume(host, until) {
+  const existing = thumbnailHostResumeTimers.get(host);
+  if (existing && existing.until >= until) {
+    return;
+  }
+  if (existing) {
+    clearTimeout(existing.timer);
+  }
+  const delay = Math.max(0, until - Date.now()) + 60000 + Math.floor(Math.random() * 5 * 60000);
+  const timer = setTimeout(function () {
+    thumbnailHostResumeTimers.delete(host);
+    if (accountDeletionInProgress || !getThumbnailLookupStorageKey()) {
+      return;
+    }
+    const stillUntil = getActiveThumbnailHostPauses()[host];
+    if (stillUntil) {
+      // Made longer meanwhile (another tab): wait for that instead.
+      scheduleThumbnailHostResume(host, stillUntil);
+      return;
+    }
+    // Only once the first sweep has run; before that it covers this host.
+    if (thumbnailBackfillStarted) {
+      sweepVideoThumbnails(host);
+    }
+  }, delay);
+  thumbnailHostResumeTimers.set(host, { timer: timer, until: until });
+}
+
+function clearThumbnailHostResumeTimers() {
+  thumbnailHostResumeTimers.forEach(function (entry) {
+    clearTimeout(entry.timer);
+  });
+  thumbnailHostResumeTimers.clear();
+}
+
+// --- One-time retry for old RedGifs entries ---
+// Before RedGifs had its own lookup, its pages got a permanent "no_image"
+// answer, so those entries carry thumbnailTriedFor and the sweep skipped
+// them for good. Each is retried until one RedGifs retry gets a final
+// answer (a thumbnail or a permanent "no thumbnail"); then
+// redgifsRetryDone is saved in the per-user record. Paused /
+// host_unavailable answers don't count, so it tries again later.
+const redgifsRetryUrlKeys = new Set(); // url keys picked for the retry this session
+
+function noteRedgifsRetryFinalAnswer(urlKey) {
+  if (!redgifsRetryUrlKeys.has(urlKey)) {
+    return;
+  }
+  const state = loadThumbnailLookupState();
+  if (!state.redgifsRetryDone) {
+    state.redgifsRetryDone = true;
+    saveThumbnailLookupState(state);
+  }
+}
+
 // --- Server daily limit (link-preview reason "daily_limit") ---
 // The limit is per user per UTC day, so it lifts at the next 00:00 UTC.
 let linkPreviewResumeTimer = null;
@@ -4462,9 +4638,11 @@ let thumbnailQueueGeneration = 0;
 // for every caller asking about the same URL. Resolves with "retry
 // later" straight away if the URL is on hold or today's limit is used up.
 // options.userInitiated (the paste box only): a hold from a temporary
-// failure doesn't block, once per link per THUMBNAIL_FORCED_RETRY_GAP_MS.
+// failure doesn't block, once per link per THUMBNAIL_FORCED_RETRY_GAP_MS,
+// and neither does a host pause (it's one request the user asked for).
 // Every other limit below still applies.
 function queueThumbnailLookup(link, options) {
+  const userInitiated = !!(options && options.userInitiated);
   const urlKey = normalizeThumbnailLookupUrl(link);
   // YouTube links are all asked at www.youtube.com (oEmbed), so they
   // share one host for spacing, youtu.be included.
@@ -4477,12 +4655,24 @@ function queueThumbnailLookup(link, options) {
   }
   const existing = thumbnailQueueByKey.get(urlKey);
   if (existing) {
+    if (userInitiated) {
+      // The paste box shares this request: a host pause mustn't drop it.
+      existing.userInitiated = true;
+    }
     return existing.promise;
+  }
+  if (!userInitiated && !isYouTubeLink(link)) {
+    const pausedUntil = getActiveThumbnailHostPauses()[normalizeThumbnailPauseHost(host)];
+    if (pausedUntil) {
+      // Host pause: skipped silently (no request, no record, no message).
+      scheduleThumbnailHostResume(normalizeThumbnailPauseHost(host), pausedUntil);
+      return Promise.resolve(Object.assign({}, THUMBNAIL_RETRY_LATER, { hostPaused: true }));
+    }
   }
   const hold = getThumbnailLookupHold(urlKey);
   if (hold) {
     const permanent = isPermanentThumbnailReason(hold.r);
-    const mayForce = !!(options && options.userInitiated) && !permanent &&
+    const mayForce = userInitiated && !permanent &&
       Date.now() - (Number(hold.f) || 0) >= THUMBNAIL_FORCED_RETRY_GAP_MS;
     if (!mayForce) {
       // Another entry already learned this page has no thumbnail: same answer.
@@ -4509,7 +4699,8 @@ function queueThumbnailLookup(link, options) {
   const promise = new Promise(function (resolve) {
     resolveItem = resolve;
   });
-  const item = { urlKey: urlKey, link: link, host: host, resolve: resolveItem, promise: promise };
+  const item = { urlKey: urlKey, link: link, host: host, resolve: resolveItem, promise: promise,
+    userInitiated: userInitiated };
   thumbnailQueue.push(item);
   thumbnailQueueByKey.set(urlKey, item);
   pumpThumbnailQueue();
@@ -4526,6 +4717,26 @@ function dropWaitingThumbnailLookups() {
   });
 }
 
+// Gives up on waiting lookups for a paused host (paste-box ones stay).
+// Silent: "retry later", no record; the host's resume timer picks the
+// entries up again once the pause ends.
+function dropThumbnailLookupsOnPausedHosts() {
+  const pauses = getActiveThumbnailHostPauses();
+  if (Object.keys(pauses).length === 0) {
+    return;
+  }
+  for (let i = thumbnailQueue.length - 1; i >= 0; i--) {
+    const waiting = thumbnailQueue[i];
+    const host = normalizeThumbnailPauseHost(waiting.host);
+    if (!waiting.userInitiated && !isYouTubeLink(waiting.link) && pauses[host]) {
+      thumbnailQueue.splice(i, 1);
+      thumbnailQueueByKey.delete(waiting.urlKey);
+      scheduleThumbnailHostResume(host, pauses[host]);
+      waiting.resolve(Object.assign({}, THUMBNAIL_RETRY_LATER, { hostPaused: true }));
+    }
+  }
+}
+
 // Starts the next request if one is allowed now; otherwise sets a timer
 // for when it will be. Safe to call any time, as often as you like.
 function pumpThumbnailQueue() {
@@ -4540,6 +4751,10 @@ function pumpThumbnailQueue() {
   }
   if (isThumbnailDailyLimitReached()) {
     dropWaitingThumbnailLookups();
+    return;
+  }
+  dropThumbnailLookupsOnPausedHosts();
+  if (thumbnailQueue.length === 0) {
     return;
   }
 
@@ -4583,6 +4798,7 @@ async function runThumbnailQueueItem(item) {
   thumbnailLastRequestAt = startedAt;
   thumbnailHostLastRequestAt.set(item.host, startedAt);
   thumbnailRecentRequestTimes.push(startedAt);
+  const countedDay = getThumbnailDayStamp();
   countThumbnailRequestToday();
 
   let requeued = false;
@@ -4605,10 +4821,21 @@ async function runThumbnailQueueItem(item) {
       thumbnailConsecutiveErrors = 0;
       forgetThumbnailLookupFailure(item.urlKey);
       thumbnailResultsByUrl.set(item.urlKey, found);
+      noteRedgifsRetryFinalAnswer(item.urlKey);
       item.resolve(Object.assign({ definitive: true }, found));
+    } else if (outcome.failure === 'host_paused') {
+      // The function won't look up this website right now: pause the
+      // host and drop this item. Gently: no failure record, no error
+      // count, no device-limit count, no "no thumbnail" mark (the answer
+      // isn't definitive), not put back in line. The host's resume timer
+      // brings it back once the pause ends.
+      setThumbnailHostPause(item.host, outcome.reason);
+      uncountThumbnailRequestToday(countedDay);
+      item.resolve(Object.assign({}, THUMBNAIL_RETRY_LATER, { reason: outcome.reason, hostPaused: true }));
     } else if (outcome.failure === 'permanent') {
       thumbnailConsecutiveErrors = 0;
       recordThumbnailLookupFailure(item.urlKey, outcome.reason, true);
+      noteRedgifsRetryFinalAnswer(item.urlKey);
       item.resolve(Object.assign({ definitive: true }, found));
     } else if (outcome.failure === 'daily_limit') {
       // The server's per-user daily limit: not this link's fault, so no
@@ -4671,6 +4898,11 @@ function resetThumbnailQueue() {
   thumbnailConsecutiveErrors = 0;
   clearTimeout(linkPreviewResumeTimer);
   linkPreviewResumeTimer = null;
+  // Host pauses belong to the user (their stored copy goes with
+  // removeThumbnailLookupStorage()); forget the in-memory one too.
+  thumbnailHostPauseMemory = { key: null, pauses: {} };
+  clearThumbnailHostResumeTimers();
+  redgifsRetryUrlKeys.clear();
 }
 
 window.addEventListener('online', pumpThumbnailQueue);
@@ -4690,8 +4922,9 @@ function canHaveLinkCover(entry) {
 // No network: a thumbnail this entry's link already has somewhere -
 // a YouTube link, or another entry with the same (normalized) link that
 // already saved a thumbnail or a "no thumbnail" answer (its MangaUpdates
-// chapter count comes along too). null if none.
-function findThumbnailWithoutLookup(link, entryId) {
+// chapter count comes along too). null if none. ignoreTriedFor: another
+// entry's "no thumbnail" answer doesn't count (the RedGifs retry).
+function findThumbnailWithoutLookup(link, entryId, ignoreTriedFor) {
   const youTubeThumbnail = getYouTubeThumbnail(link);
   if (youTubeThumbnail) {
     return { thumbnailUrl: youTubeThumbnail, definitive: true };
@@ -4713,7 +4946,8 @@ function findThumbnailWithoutLookup(link, entryId) {
         normalizeThumbnailLookupUrl(other.thumbnailForLink) === urlKey) {
       return Object.assign({ thumbnailUrl: other.thumbnailUrl, definitive: true }, otherDetails);
     }
-    if (other.thumbnailTriedFor && normalizeThumbnailLookupUrl(other.thumbnailTriedFor) === urlKey) {
+    if (!ignoreTriedFor && other.thumbnailTriedFor &&
+        normalizeThumbnailLookupUrl(other.thumbnailTriedFor) === urlKey) {
       return Object.assign({ thumbnailUrl: null, definitive: true }, otherDetails);
     }
   }
@@ -4759,8 +4993,11 @@ const thumbnailLookupsInFlight = new Map();
 
 // Works out (or clears) the thumbnail for one entry, then syncs it.
 // Safe to call any time; it does nothing if the entry is already
-// resolved or already marked "no thumbnail" for its current link.
-async function resolveThumbnailForEntry(entry) {
+// resolved or already marked "no thumbnail" for its current link -
+// unless options.ignoreTriedFor (the one-time RedGifs retry) asks again
+// past that mark.
+async function resolveThumbnailForEntry(entry, options) {
+  const ignoreTriedFor = !!(options && options.ignoreTriedFor);
   if (!entry || !entry.id || accountDeletionInProgress) {
     return;
   }
@@ -4780,7 +5017,7 @@ async function resolveThumbnailForEntry(entry) {
     }
     return;
   }
-  if (entry.thumbnailForLink === link || entry.thumbnailTriedFor === link) {
+  if (entry.thumbnailForLink === link || (entry.thumbnailTriedFor === link && !ignoreTriedFor)) {
     return;
   }
 
@@ -4792,7 +5029,7 @@ async function resolveThumbnailForEntry(entry) {
   const lookup = (async function () {
     // YouTube / another entry's saved answer first (no network), then
     // the polite queue (may wait a while, or answer "retry later").
-    const result = findThumbnailWithoutLookup(link, entryId) ||
+    const result = findThumbnailWithoutLookup(link, entryId, ignoreTriedFor) ||
       await queueThumbnailLookup(link);
 
     // Race guard: the entry may have been deleted, reloaded, or had its
@@ -4890,7 +5127,53 @@ async function resolvePreviewTitleForEntry(entryId, link, temporaryTitle) {
 // go through the polite queue, which does the spacing, the limits and
 // skips links still waiting out a failure backoff. Skipped entirely if
 // offline, logged out, or there are queued writes that haven't synced yet.
+// Links on a paused host are skipped silently. Old RedGifs entries get
+// their one-time retry here (see redgifsRetryUrlKeys).
 let thumbnailBackfillStarted = false;
+
+// Hands every Video still missing a cover to resolveThumbnailForEntry().
+// onlyHost: just the links on that host (when its pause has ended).
+function sweepVideoThumbnails(onlyHost) {
+  const lookupState = loadThumbnailLookupState();
+  const pauses = getActiveThumbnailHostPauses();
+  manhwaEntries.forEach(function (entry) {
+    if (!entry || entry.type !== 'Videos') {
+      return;
+    }
+    const link = getValidVideoLink(entry.link);
+    if (!link || entry.thumbnailForLink === link) {
+      return;
+    }
+    const urlKey = normalizeThumbnailLookupUrl(link);
+    const host = normalizeThumbnailPauseHost(getThumbnailLookupHost(urlKey));
+    if (onlyHost && host !== onlyHost) {
+      return;
+    }
+    if (host && pauses[host] && !isYouTubeLink(link)) {
+      // Host pause: skip silently; its resume timer sweeps it later.
+      scheduleThumbnailHostResume(host, pauses[host]);
+      return;
+    }
+    let retry = false;
+    if (entry.thumbnailTriedFor === link) {
+      const mayRetry = host === REDGIFS_HOST && !entry.thumbnailUrl &&
+        (!lookupState.redgifsRetryDone || redgifsRetryUrlKeys.has(urlKey));
+      if (!mayRetry) {
+        return;
+      }
+      retry = true;
+      // Only an old "no thumbnail" hold is lifted; a hold from a temporary
+      // failure is still waited out.
+      const record = lookupState.urls[urlKey];
+      if (record && isPermanentThumbnailReason(record.r)) {
+        forgetThumbnailLookupFailure(urlKey);
+      }
+      redgifsRetryUrlKeys.add(urlKey);
+    }
+    // Not awaited: the queue paces these in the background.
+    resolveThumbnailForEntry(entry, retry ? { ignoreTriedFor: true } : undefined);
+  });
+}
 
 async function backfillVideoThumbnails() {
   if (thumbnailBackfillStarted || !navigator.onLine || accountDeletionInProgress) {
@@ -4907,16 +5190,7 @@ async function backfillVideoThumbnails() {
     }
     thumbnailBackfillStarted = true;
 
-    manhwaEntries.filter(function (entry) {
-      if (entry.type !== 'Videos') {
-        return false;
-      }
-      const link = getValidVideoLink(entry.link);
-      return !!link && entry.thumbnailForLink !== link && entry.thumbnailTriedFor !== link;
-    }).forEach(function (entry) {
-      // Not awaited: the queue paces these in the background.
-      resolveThumbnailForEntry(entry);
-    });
+    sweepVideoThumbnails('');
   } catch (err) {
     console.warn('Thumbnail backfill failed:', err);
   }
@@ -9230,6 +9504,7 @@ const moreDetails = document.getElementById('moreDetails');
 
 const LINK_UNREADABLE_MESSAGE = "Couldn't read that link. Fill it in yourself.";
 const LINK_TIMED_OUT_MESSAGE = 'That link timed out. Try again, or fill it in yourself.';
+const LINK_HOST_PAUSED_MESSAGE = 'RedGifs covers are paused right now. You can add a cover yourself.';
 const LINK_PASTE_TYPING_DELAY_MS = 700;
 
 let pastedLookupLink = '';     // the https link being / been looked up ('' = none)
@@ -9387,6 +9662,10 @@ function handlePasteBoxChange() {
     if (isReadableLinkResult(result, link)) {
       showLinkPreview(result, link);
       fillTitleFromLookup(result, link);
+    } else if (result && !result.definitive && result.hostPaused) {
+      // "paused" / "host_unavailable" (the host pause is already set).
+      showLinkPreviewMessage(LINK_HOST_PAUSED_MESSAGE);
+      moreDetails.open = true;
     } else if (result && !result.definitive && result.reason === 'timeout') {
       showLinkPreviewMessage(LINK_TIMED_OUT_MESSAGE);
       moreDetails.open = true;
