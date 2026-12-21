@@ -554,6 +554,11 @@ body.quick-note-scroll-lock {
   text-decoration: underline;
 }
 
+/* No series page to link to: the name is plain text, not a link. */
+.details-credit a:not([href]) {
+  text-decoration: none;
+}
+
 /* "More details": the rest of the old fields, closed by default. Inside,
    the fields flow exactly like they did as direct children of .form. */
 .more-details {

@@ -6913,7 +6913,7 @@ function updateDetailLinkDetails(entry) {
   const fromMangaUpdates = entry.detailsSource === 'mangaupdates';
   detailDetailsCredit.hidden = !fromMangaUpdates;
   if (fromMangaUpdates) {
-    detailDetailsCreditLink.href = getMangaUpdatesCreditUrl(entry.link);
+    setMangaUpdatesCreditLink(detailDetailsCreditLink, entry.link);
   }
 }
 
@@ -9469,19 +9469,41 @@ let autoFilledTitle = '';      // what a lookup put in titleInput
 let autoFilledReadingLink = '';// what the paste put in linkInput
 let linkPasteTimer = null;
 
-// Where the "Details from MangaUpdates" credit points: the series page if
-// the link is one, otherwise the MangaUpdates home page.
+// Where the "Details from MangaUpdates" credit points: the series page the
+// user pasted or saved, but only when that link is https on
+// mangaupdates.com or www.mangaupdates.com. Returns '' otherwise, and the
+// credit is then shown as plain text (see setMangaUpdatesCreditLink()).
 function getMangaUpdatesCreditUrl(link) {
   const cleaned = getValidVideoLink(link);
-  try {
-    const host = new URL(cleaned).hostname.toLowerCase().replace(/\.$/, '').replace(/^www\./, '');
-    if (host === 'mangaupdates.com' && isSafeThumbnailUrl(cleaned)) {
-      return cleaned;
-    }
-  } catch (err) {
-    // Not a usable link: fall through to the home page.
+  if (!cleaned) {
+    return '';
   }
-  return 'https://www.mangaupdates.com/';
+  let parsed;
+  try {
+    parsed = new URL(cleaned);
+  } catch (err) {
+    return '';
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) {
+    return '';
+  }
+  if (host !== 'mangaupdates.com' && host !== 'www.mangaupdates.com') {
+    return '';
+  }
+  return cleaned;
+}
+
+// Points the credit's "MangaUpdates" at the series page, or makes it plain
+// text (an <a> with no href is not a link) when there's no usable page.
+// target="_blank" and rel="noopener noreferrer" are set in index.html.
+function setMangaUpdatesCreditLink(anchor, link) {
+  const url = getMangaUpdatesCreditUrl(link);
+  if (url) {
+    anchor.href = url;
+  } else {
+    anchor.removeAttribute('href');
+  }
 }
 
 // A page title, tidied: no control characters, single spaces, max 200.
@@ -9552,7 +9574,7 @@ function showLinkPreview(result, link) {
   const fromMangaUpdates = result.source === 'mangaupdates';
   linkPreviewCredit.hidden = !fromMangaUpdates;
   if (fromMangaUpdates) {
-    linkPreviewCreditLink.href = getMangaUpdatesCreditUrl(link);
+    setMangaUpdatesCreditLink(linkPreviewCreditLink, link);
   }
 
   linkPreviewMessage.hidden = true;
