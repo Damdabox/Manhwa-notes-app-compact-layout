@@ -100,9 +100,6 @@ import { createContextClient, verifyAuth } from "npm:@supabase/server@1.10.0/cor
 const ALLOWED_ORIGINS: readonly string[] = [
   "https://getdamda.com",
   "https://damdabox.github.io",
-  // REMOVE BEFORE MERGING: temporary local testing origins (python3 -m http.server 5500).
-  "http://localhost:5500",
-  "http://127.0.0.1:5500",
 ];
 
 const MAX_URL_LENGTH = 2048;
