@@ -7,7 +7,7 @@
 // `cache: 'no-store'`), and the cache below is only a fallback for when the
 // device is offline. There is no long-term "keep serving old files" cache
 // to go stale, so there's nothing to bump per release.
-const CACHE_NAME = 'manhwa-notes-offline-fallback-v3';
+const CACHE_NAME = 'manhwa-notes-offline-fallback-v4';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
@@ -28,6 +28,10 @@ self.addEventListener('fetch', event => {
   // a real error, not a replayed old response.
   const url = new URL(event.request.url);
   if (url.hostname.endsWith('.supabase.co')) return;
+  // Third-party images (link covers) go straight from the browser, so the
+  // <img>'s referrerpolicy="no-referrer" is respected; some hosts refuse
+  // images when a Referer is sent.
+  if (event.request.destination === 'image' && url.origin !== self.location.origin) return;
 
   event.respondWith(
     fetch(event.request, { cache: 'no-store' })

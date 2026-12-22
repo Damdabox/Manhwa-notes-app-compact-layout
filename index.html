@@ -166,60 +166,87 @@
       <button type="button" class="type-pill" data-type="Videos">Videos</button>
     </div>
 
-    <input type="text" id="titleInput" placeholder="Enter title" aria-label="Title">
-
-    <!-- Author + progress row: on phone widths these sit side by side in
-         one row (see .author-progress-row in style.css) - on
-         laptop/tablet this wrapper div has no visual effect at all
-         (display: contents), so the fields flow exactly like they did
-         before this wrapper was added. -->
-    <div class="author-progress-row">
-      <!-- Author: only makes sense for Manhwa / Other Comics (a "Videos"
-           entry doesn't really have an "author" in the same sense), so
-           this is shown/hidden based on the Type dropdown above, the
-           same way the progress fields below are - see
-           updateAuthorFieldVisibility() in script.js. Manhwa is the
-           default Type (see the <select> above), so this starts
-           visible with no inline style="display: none" needed here. -->
-      <input type="text" id="authorInput" placeholder="Author">
-
-      <!-- Progress fields: exactly ONE of these groups is visible at a
-           time, based on whichever type is picked above. All four still
-           exist in the page at all times (just hidden with style="display:
-           none") - script.js only ever toggles which are shown, it never
-           adds/removes them, which keeps the show/hide logic simple. See
-           updateProgressFieldsVisibility() in script.js. -->
-      <input type="text" id="chapterInput" placeholder="Chapter #">
-      <input type="text" id="volumeInput" placeholder="Volume #" style="display: none;">
-      <input type="text" id="pageInput" placeholder="Page #" style="display: none;">
-      <input type="text" id="episodeInput" placeholder="Episode # (optional)" style="display: none;">
+    <!-- Paste a link: the main field. Pasting (or typing) an https link
+         looks it up through the polite queue (link-preview-v2) and shows a
+         small preview: cover, title, and chapter count for MangaUpdates
+         links. The lookup fills in Title and Reading link below only if
+         they're empty - never over anything typed. See "Paste a link" in
+         script.js. -->
+    <div class="link-paste-box">
+      <input type="url" id="linkPasteInput" class="link-paste-input" placeholder="Paste a link" aria-label="Paste a link" title="Paste a link to fill in the cover and title" autocomplete="off" inputmode="url">
+      <div id="linkPreviewCard" class="link-preview-card" hidden>
+        <img id="linkPreviewImage" class="link-preview-image" alt="" referrerpolicy="no-referrer" hidden>
+        <div class="link-preview-text">
+          <p id="linkPreviewTitle" class="link-preview-title"></p>
+          <p id="linkPreviewMeta" class="link-preview-meta" hidden></p>
+          <p id="linkPreviewCredit" class="details-credit" hidden>Details from <a id="linkPreviewCreditLink" target="_blank" rel="noopener noreferrer">MangaUpdates</a></p>
+        </div>
+      </div>
+      <p id="linkPreviewMessage" class="link-preview-message" role="status" aria-live="polite" hidden></p>
     </div>
 
-    <input type="text" id="linkInput" placeholder="Link (URL)" aria-label="Link" title="Where you read or watch it (optional)">
-    <select id="statusInput" aria-label="Status">
-      <option value="Reading">Reading</option>
-      <option value="Ongoing">Ongoing</option>
-      <option value="Completed">Completed</option>
-      <option value="Recommended">Recommended</option>
-    </select>
+    <!-- More details: the rest of the old fields. Closed by default; opens
+         by itself when a link can't be read, or when Add Entry is pressed
+         with neither a link nor a title. -->
+    <details id="moreDetails" class="more-details">
+      <summary>More details</summary>
+      <div class="more-details-body">
+      <input type="text" id="titleInput" placeholder="Enter title" aria-label="Title">
 
-    <!-- Tags: type a word into tagInput and click "Add Tag" (or press
-         Enter) to drop it into tagsPreview as a little removable chip.
-         You can add as many as you like before clicking "Add Entry" -
-         script.js is what actually keeps track of the list of tags
-         you've built up and turns them into chips. type="button" on
-         both buttons here just means "don't try to submit a form when
-         clicked" (there's no <form> element on this page, so it's not
-         strictly required, but it's the correct/expected type for a
-         button that isn't meant to submit anything). -->
-    <div class="tag-input-row">
-      <input type="text" id="tagInput" placeholder="Add a tag (e.g. isekai)" aria-label="Tag">
-      <button id="addTagButton" type="button">Add Tag</button>
-    </div>
-    <div id="tagsPreview" class="tags-preview"></div>
+      <!-- Author + progress row: on phone widths these sit side by side in
+           one row (see .author-progress-row in style.css) - on
+           laptop/tablet this wrapper div has no visual effect at all
+           (display: contents), so the fields flow exactly like they did
+           before this wrapper was added. -->
+      <div class="author-progress-row">
+        <!-- Author: only makes sense for Manhwa / Other Comics (a "Videos"
+             entry doesn't really have an "author" in the same sense), so
+             this is shown/hidden based on the Type dropdown above, the
+             same way the progress fields below are - see
+             updateAuthorFieldVisibility() in script.js. Manhwa is the
+             default Type (see the <select> above), so this starts
+             visible with no inline style="display: none" needed here. -->
+        <input type="text" id="authorInput" placeholder="Author">
+
+        <!-- Progress fields: exactly ONE of these groups is visible at a
+             time, based on whichever type is picked above. All four still
+             exist in the page at all times (just hidden with style="display:
+             none") - script.js only ever toggles which are shown, it never
+             adds/removes them, which keeps the show/hide logic simple. See
+             updateProgressFieldsVisibility() in script.js. -->
+        <input type="text" id="chapterInput" placeholder="Chapter #">
+        <input type="text" id="volumeInput" placeholder="Volume #" style="display: none;">
+        <input type="text" id="pageInput" placeholder="Page #" style="display: none;">
+        <input type="text" id="episodeInput" placeholder="Episode # (optional)" style="display: none;">
+      </div>
+
+      <input type="text" id="linkInput" placeholder="Reading link (URL)" aria-label="Reading link" title="Where you read or watch it (optional). Filled in from the pasted link unless you type your own.">
+      <select id="statusInput" aria-label="Status">
+        <option value="Reading">Reading</option>
+        <option value="Ongoing">Ongoing</option>
+        <option value="Completed">Completed</option>
+        <option value="Recommended">Recommended</option>
+      </select>
+
+      <!-- Tags: type a word into tagInput and click "Add Tag" (or press
+           Enter) to drop it into tagsPreview as a little removable chip.
+           You can add as many as you like before clicking "Add Entry" -
+           script.js is what actually keeps track of the list of tags
+           you've built up and turns them into chips. type="button" on
+           both buttons here just means "don't try to submit a form when
+           clicked" (there's no <form> element on this page, so it's not
+           strictly required, but it's the correct/expected type for a
+           button that isn't meant to submit anything). -->
+      <div class="tag-input-row">
+        <input type="text" id="tagInput" placeholder="Add a tag (e.g. isekai)" aria-label="Tag">
+        <button id="addTagButton" type="button">Add Tag</button>
+      </div>
+      <div id="tagsPreview" class="tags-preview"></div>
+      </div>
+    </details>
 
     <button id="addButton" type="button">Add Entry</button>
-    <button id="bulkAddButton" type="button" title="Add many titles at once">Bulk Add</button>
+    <button id="bulkAddButton" type="button" title="Add many titles or links at once">Bulk Add</button>
 
     <!-- Quick Notes: a completely separate feature from the Manhwa/Other
          Comics/Videos entries above - just a title + a block of
@@ -253,7 +280,7 @@
          "Add Entry sheet" section in script.js for both click
          handlers. -->
     <div class="add-entry-sheet-secondary-row">
-      <button type="button" id="sheetBulkAddLink" class="add-entry-sheet-secondary-link" title="Add many titles at once">Bulk add</button>
+      <button type="button" id="sheetBulkAddLink" class="add-entry-sheet-secondary-link" title="Add many titles or links at once">Bulk add</button>
       <button type="button" id="sheetQuickNoteLink" class="add-entry-sheet-secondary-link" title="Save a quick note or link without a full entry">Quick note</button>
     </div>
   </div>
@@ -324,7 +351,7 @@
       <button type="button" class="type-pill" data-type="Videos">Videos</button>
     </div>
 
-    <textarea id="bulkAddTextarea" class="bulk-add-textarea" rows="8" placeholder="Paste titles here - one blank line between each comic. If a title wraps onto a second line with no blank line after it, both lines get joined into one title.
+    <textarea id="bulkAddTextarea" class="bulk-add-textarea" rows="8" placeholder="Paste titles (a blank line between each) or links (one per line). Two lines with no blank line between them become one title.
 
 Example:
 Solo Leveling
@@ -334,6 +361,10 @@ Viewpoint
 
 The Beginning After
 The End"></textarea>
+    <!-- Which way the paste will be read, updated as you type: titles
+         (blank line between each) or one link per line. See
+         updateBulkAddModeHint() in script.js. -->
+    <p id="bulkAddModeHint" class="bulk-add-mode-hint" aria-live="polite"></p>
 
     <div class="bulk-add-controls">
       <select id="bulkAddStatusInput" aria-label="Status for all pasted titles" title="Status given to every pasted title">
@@ -550,7 +581,7 @@ The End"></textarea>
        failed load, or once any entry exists. -->
   <div id="libraryEmptyState" class="library-empty-state" hidden>
     <h2 class="library-empty-state-heading">Your library is empty</h2>
-    <p class="library-empty-state-text">Add your first title with the form above. Pick a type, enter a title, and tap Add Entry. You can add a link to wherever you read or watch it.</p>
+    <p class="library-empty-state-text">Add your first title with the form above. Pick a type, paste a link or type a title, and tap Add Entry.</p>
     <button id="libraryEmptyStateAddButton" type="button" class="library-empty-state-button">Add my first title</button>
   </div>
 
@@ -655,6 +686,10 @@ The End"></textarea>
                with the entry's actual link, so what you see is exactly
                where it'll take you - see showDetailView() in script.js. -->
           <a id="detailLink" class="detail-link" target="_blank" rel="noopener noreferrer"></a>
+
+          <!-- Shown only when this entry's details came from MangaUpdates
+               (entry.detailsSource === "mangaupdates"). See showDetailView(). -->
+          <p id="detailDetailsCredit" class="details-credit" hidden>Details from <a id="detailDetailsCreditLink" target="_blank" rel="noopener noreferrer">MangaUpdates</a></p>
 
           <!-- Read-only tag chips. Reuses the same "tags-preview"/
                "tag-chip" look as the Add-comic form and edit mode, but
@@ -1065,7 +1100,7 @@ The End"></textarea>
       </div>
 
       <div class="privacy-modal-body">
-        <p><em>Last updated: December 10, 2026</em></p>
+        <p><em>Last updated: December 20, 2026</em></p>
 
         <p><strong>What Damda is</strong><br>
         Damda (getdamda.com) is a personal tool for keeping track of what you read and watch. It doesn't host, provide or recommend any content.</p>
@@ -1090,10 +1125,11 @@ The End"></textarea>
         When you log out, your login session, the remembered entry type and the link lookup record are cleared. Saved images, unsynced changes and the card size and dimming settings stay on the device, so any unsynced changes can upload the next time you log in. Deleting your account clears all of it from the device you delete it on.</p>
 
         <p><strong>Link previews</strong><br>
-        When you save a video or link, Damda tries to find its title and preview image.<br>
+        When you paste or save a link, Damda tries to find its title and cover or preview image.<br>
         &bull; For most links, the link is sent to Damda's server, which reads the page's title and preview image. We don't keep the link. We only keep a daily count of lookups for each account, to set a fair daily limit.<br>
+        &bull; For MangaUpdates series links, Damda's server asks MangaUpdates (mangaupdates.com) for the series' title, cover and chapter count. Only the series number from the link is sent, not your account details. If that doesn't work, the page itself may be read as above.<br>
         &bull; For YouTube links, your browser asks YouTube for the title directly. The link isn't sent to Damda's server.<br>
-        &bull; Thumbnails then load from the original site or from YouTube.<br>
+        &bull; Covers and thumbnails then load from the original site, from YouTube or from MangaUpdates.<br>
         This means those sites can see that your device made a request.</p>
 
         <p><strong>Hosting and services</strong><br>
