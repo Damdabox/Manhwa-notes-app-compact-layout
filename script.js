@@ -9458,9 +9458,9 @@ const linkPreviewCreditLink = document.getElementById('linkPreviewCreditLink');
 const linkPreviewMessage = document.getElementById('linkPreviewMessage');
 const moreDetails = document.getElementById('moreDetails');
 
-const LINK_UNREADABLE_MESSAGE = "Couldn't read that link. Fill it in yourself.";
-const LINK_TIMED_OUT_MESSAGE = 'That link timed out. Try again, or fill it in yourself.';
-const LINK_HOST_PAUSED_MESSAGE = 'RedGifs covers are paused right now. You can add a cover yourself.';
+const LINK_UNREADABLE_MESSAGE = "Couldn't read that link. Fill it in manually.";
+const LINK_TIMED_OUT_MESSAGE = 'That link timed out. Try again, or fill it in manually.';
+const LINK_HOST_PAUSED_MESSAGE = 'RedGifs covers are paused right now. You can add a cover manually.';
 const LINK_PASTE_TYPING_DELAY_MS = 700;
 
 let pastedLookupLink = '';     // the https link being / been looked up ('' = none)
